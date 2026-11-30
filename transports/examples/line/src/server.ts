@@ -29,9 +29,14 @@
  *   - transport/webhook {method,path,headers,bodyB64} → verify x-line-signature over the raw bytes,
  *                                                        enqueue events, return {status:200} (401 on a
  *                                                        signature mismatch). The door's forward tool.
- *   - transport/health  {}                            → process liveness + inbound counters (arms the
- *                                                        framework's silent-drop net + the cert temporal
- *                                                        cursor proof).
+ *   - transport/health  {}                            → whether LINE can really deliver to us (the last
+ *                                                        verdict of the hourly LINE webhook-endpoint test,
+ *                                                        see inbound-check.ts) + inbound counters (arm the
+ *                                                        framework's silent-drop net + cert cursor proof).
+ *   - transport/test_knock {}                         → {requested, detail?}: ASK LINE to send a signed test
+ *                                                        knock to the webhook address it holds (contract 0.2,
+ *                                                        inbound_proof: test_knock; see test-knock.ts). LINE
+ *                                                        sends it — this connector never knocks on the door.
  *   - notifications/transport/message_available          → emitted on new inbound (a WAKEUP only).
  *   - notifications/transport/needs_attention {reason}   → a HUMAN must act (revoked token).
  * Never bytes on the wire (webhook payloads are the ONE §3.3 exception — small signed JSON events, the
@@ -68,7 +73,8 @@
  *
  * NO PAIRING, `session_held: false`: a token-paste connector holds no exportable login; the supervisor
  * simply re-spawns it. A webhook connector via the door has NO local listener and NO provider socket to
- * heartbeat — `transport/health` reports process liveness + inbound counters only.
+ * heartbeat — `transport/health` reports the real inbound check's verdict (LINE's own webhook test,
+ * at start and hourly) + inbound counters.
  */
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -79,6 +85,18 @@ import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
+import {
+  runInboundCheck,
+  healthFieldsFor,
+  InboundTracker,
+  startInboundChecks,
+  waitForDoor,
+  probeLocalService,
+  localServiceProbeUrl,
+  doorNotReadyResult,
+  type SchedulerHandle,
+} from './inbound-check.js'
+import { requestTestKnock } from './test-knock.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -92,6 +110,9 @@ const HEALTH_TOOL = 'transport/health'
 // Value MUST match the framework WEBHOOK_TOOL ('transport/webhook' in wire-protocol.ts). The framework's
 // public /hook/line door forwards each raw provider knock to this tool as {method,path,headers,bodyB64}.
 const WEBHOOK_TOOL = 'transport/webhook'
+// Value MUST match the framework TEST_KNOCK_TOOL ('transport/test_knock' in wire-protocol.ts). Connector
+// contract 0.2: the framework calls it to have LINE send a test knock, then watches its own door.
+const TEST_KNOCK_TOOL = 'transport/test_knock'
 const MESSAGE_AVAILABLE = 'notifications/transport/message_available'
 // Control-plane notification the connector emits when a HUMAN must act (revoked token).
 const NEEDS_ATTENTION = 'notifications/transport/needs_attention'
@@ -1156,7 +1177,12 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: HEALTH_TOOL,
-      description: 'report process liveness + inbound counters (arms the framework silent-drop net + cert cursor proof)',
+      description: 'report whether LINE can deliver to this connector (hourly LINE webhook-endpoint test) + inbound counters',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: TEST_KNOCK_TOOL,
+      description: "ask LINE to send a signed test knock to the webhook address it holds (LINE's test webhook endpoint call); returns {requested, detail?}",
       inputSchema: { type: 'object', properties: {} },
     },
   ],
@@ -1326,6 +1352,25 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
+  if (req.params.name === TEST_KNOCK_TOOL) {
+    // Connector contract 0.2 (inbound_proof: test_knock). The cert-run answer is keyed ONLY on the explicit
+    // TRANSPORT_CONFORMANCE=1 env (CONFORMANCE_ENV) — never on isCertRun()/conformanceSeen/loopback/traffic —
+    // so it can never be reached in a live run. Live: LINE is asked to knock; we never knock ourselves.
+    let answer: { requested: boolean; detail?: string }
+    try {
+      answer = await requestTestKnock({ certRun: CONFORMANCE_ENV, apiBase: API_BASE, token: accessToken })
+    } catch {
+      answer = { requested: false, detail: "couldn't ask LINE to send a test knock" } // requestTestKnock never throws; belt only
+    }
+    if (!CONFORMANCE_ENV) {
+      console.error(`[line] test knock asked of LINE: requested=${answer.requested}${answer.detail ? ` — ${answer.detail}` : ''}`)
+    }
+    return {
+      structuredContent: answer as unknown as Record<string, unknown>,
+      content: [{ type: 'text', text: JSON.stringify(answer) }],
+    }
+  }
+
   if (req.params.name === DRAIN_TOOL) {
     const { sinceCursor } = req.params.arguments as { sinceCursor: string | null }
     return { content: [{ type: 'text', text: JSON.stringify({ messages: drain(sinceCursor) }) }] }
@@ -1339,8 +1384,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     // the framework's silent-drop net + the cert temporal-contract cursor proof. `lastUpstreamActivityMs`
     // is DELIBERATELY OMITTED: a webhook is idle by design between user messages, and reporting a stale
     // last-activity would false-trip the framework's staleness recycle.
+    //
+    // 2026-11-21: "process up" is no longer "connected". In a LIVE session the answer carries the last
+    // verdict of the REAL inbound check (inbound-check.ts — LINE's own webhook-endpoint test): healthy →
+    // upstreamConnected:true; LINE cannot reach the door → reason 'inbound_unreachable' + a plain
+    // `detail` (amber, never recycled); the check could not run → 'credential' (token rejected) or
+    // 'transient' (LINE's API unreachable). Cert/echo runs never check (no network) and answer as before.
+    const inboundFields = isCertRun() ? { upstreamConnected: true } : healthFieldsFor(inboundTracker.current)
     const report = {
-      upstreamConnected: true,
+      ...inboundFields,
       inboundReceived: inboundReceivedCount,
       inboundEnqueued: inboundEnqueuedCount,
     }
@@ -1353,10 +1405,40 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   throw new Error(`unknown tool: ${req.params.name}`)
 })
 
+// ── Real inbound check (2026-11-21) ─────────────────────────────────────────────────────────────
+// At start and then once an hour, ask LINE for the webhook address it holds and run LINE's own
+// "test webhook endpoint" call (read-only toward LINE; never changes the address, never messages
+// anyone). The verdict feeds transport/health above. One log line per STATE CHANGE (never per check);
+// the owner is told through the framework's own pager, which keys on the health state this produces.
+const expectedWebhookUrl = process.env.WEBHOOK_PUBLIC_BASE
+  ? `${process.env.WEBHOOK_PUBLIC_BASE.replace(/\/+$/, '')}/line`
+  : undefined
+const inboundTracker = new InboundTracker((from, to, r) => {
+  const t = r.test
+  console.error(
+    `[line] inbound check: ${from ?? 'start'} → ${to}` +
+      (r.detail ? ` — ${r.detail}` : '') +
+      (r.endpoint ? ` | LINE holds ${r.endpoint.endpoint || '(none)'} active=${r.endpoint.active}` : '') +
+      (r.endpointMatches !== undefined ? ` matches-door=${r.endpointMatches}` : '') +
+      (t ? ` | test success=${t.success} status=${t.statusCode ?? '-'} reason=${t.reason ?? '-'} detail=${t.detail ?? '-'}` : '') +
+      (r.diagnostic ? ` | ${r.diagnostic}` : ''),
+  )
+})
+let inboundChecks: SchedulerHandle | undefined
+function stopInboundChecks(): void {
+  inboundChecks?.stop()
+}
+
 // ── Boot ──────────────────────────────────────────────────────────────────────────────────────
 process.on('SIGTERM', () => {
+  stopInboundChecks()
   process.exit(0)
 })
+process.on('SIGINT', () => {
+  stopInboundChecks()
+  process.exit(0)
+})
+mcp.onclose = () => stopInboundChecks()
 
 // Load the persisted cursor state (only meaningful for a live session — cert runs never persist).
 if (!isCertRun()) loadCursorState()
@@ -1364,3 +1446,29 @@ if (!isCertRun()) loadCursorState()
 // Inbound arrives THROUGH the framework's public /hook/line door → the transport/webhook tool. This
 // connector binds NO local listener and stands up NO funnel (§3.6). Just serve MCP over stdio.
 await mcp.connect(new StdioServerTransport())
+
+// LIVE only: cert/echo runs hold no token and touch no network. A failed check is a verdict, not a
+// crash — runInboundCheck never throws and the scheduler swallows any fault; the timer is cleared on
+// shutdown (SIGTERM/SIGINT/MCP close) and unref'd so it can never hold the process open.
+if (!isCertRun() && accessToken) {
+  // 2026-11-21: before the FIRST check only, wait until the agent's own web service behind the public
+  // door answers (a read-only loopback GET — never a knock, never /hook, never the public hostname), so a
+  // restart's "door with nothing behind it" (502) is never reported as LINE's fault.
+  const doorProbeUrl = localServiceProbeUrl({ MEDIA_ENDPOINT: process.env.MEDIA_ENDPOINT, PORT: process.env.PORT })
+  inboundChecks = startInboundChecks({
+    beforeFirst: async (stopped) => {
+      const w = await waitForDoor({
+        probe: () => probeLocalService(doorProbeUrl),
+        log: (line) => console.error(`[line] ${line}`),
+        stopped,
+        target: new URL(doorProbeUrl).host,
+      })
+      return w.ready || stopped() ? undefined : doorNotReadyResult(w.waitedMs)
+    },
+    run: () => runInboundCheck({ apiBase: API_BASE, token: accessToken, expectedEndpoint: expectedWebhookUrl }),
+    onResult: (r) => {
+      if (isCertRun()) return // a cert latch arrived meanwhile: stay out of the certified answer
+      inboundTracker.apply(r)
+    },
+  })
+}

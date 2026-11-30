@@ -7,7 +7,8 @@ and certifies. It speaks ONLY the MCP control plane — never bytes, never unpro
 ```
 <connector>/
   CAPABILITY.md        # frontmatter: interface: transport, backend, roles (CEILING only),
-                       #   session_held, requires.env, style{}, onboarding[], template_version, provenance
+                       #   session_held, requires.env, style{}, onboarding[], template_version, provenance,
+                       #   inbound_proof (required when ingress: webhook — contract 0.2)
   package.json         # "type":"module"  +  deps: @modelcontextprotocol/sdk, tsx  (MANDATORY type:module)
   package-lock.json    # committed (deterministic npm ci); node_modules is gitignored
   scripts/setup.sh     # npm ci || npm install  (folder-local node_modules — the browser-chrome pattern)
@@ -166,6 +167,67 @@ provider at MEDIA_ENDPOINT (it is tailnet-private — the provider cannot reach 
 the mint means no public door capability is live: degrade honestly (caption/text fallback) and say
 so. Underscore-prefixed paths under `/hook/` (`/hook/_media/…`) are a RESERVED framework
 namespace — never register a connector name starting with `_`.
+
+### `inbound_proof` — a webhook connector must let the framework PROVE messages reach it (contract 0.2, cert-enforced)
+
+A webhook connector can look healthy while the provider's knocks never arrive (a closed door, a
+firewall, a tunnel that drops most connections). Its own check can pass by luck — one lucky test
+try — so the framework never takes the connector's word. The framework's door sees every knock and
+whether you accepted it (a 2xx answer); it judges reachability itself. Your job is to give it a way
+to make the provider knock. Declare **one** of these in CAPABILITY.md frontmatter (required for
+every `ingress: webhook` connector; certification fails without it):
+
+| `inbound_proof:` | You provide | The framework does |
+|---|---|---|
+| `test_knock` | tool `transport/test_knock` (no arguments): ask the provider to send a test event to your public address NOW. Return `{ "requested": boolean, "detail"?: string }`. `requested: true` only if the provider really accepted the request; `detail` is the provider's own verdict in plain words (e.g. "could not connect"). | Calls the tool three times, one after another, and after each call waits up to ~20 s for a knock to arrive at its own door from the PUBLIC INTERNET AND be accepted by you. All three arrive: healthy. Any one missing: the channel shows red with your `detail` as the cause. |
+| `provider_report` | tool `transport/delivery_report` (no arguments): the provider's own report of its last delivery attempt to you. Return `{ "lastDeliveryOk": boolean \| null, "lastErrorAt"?: number (epoch MILLISECONDS, at least 1e12; a seconds epoch is rejected), "detail"?: string }` (`null` = the provider has no record yet). | Red when the provider reports a failed delivery (`lastDeliveryOk: false`) and the door has accepted no knock from the public internet since `lastErrorAt`. It can only open or hold red: it never closes an incident or proves reachability, and a report of `true` or `null` proves nothing (the channel stays "not proven" until a knock from the public internet is accepted). |
+| `none` | nothing (the provider offers no test and no report). | Healthy only while the door accepted a knock from the public internet (a signed, 2xx-answered POST) in the last 24 h; a delivered message, a backlog drained after a restart or an unmarked 2xx prove nothing; otherwise a calm "not proven" state. It never pages the owner. |
+
+Rules:
+
+- **Prefer `test_knock`, then `provider_report`; use `none` only when the provider offers neither.**
+  Read the provider's official docs for a "send test event" / "verify webhook" API (LINE has one).
+- **Never fake it.** The tool must really ask the provider. A tool that answers `requested: true`
+  without the provider knocking produces no knock at the door, and the channel shows red. A tool that
+  throws, times out, or answers `requested: false` counts as a failed round — that is the correct
+  outcome when the provider cannot reach you; put the reason in `detail`.
+- **Answer fast** (the framework allows ~15 s per call) and make the tool safe to call every hour:
+  it sends one harmless test event, nothing the owner would see as a message. Your `transport/webhook`
+  handler should accept the provider's test event with a 2xx and not enqueue it as a user message.
+- Your own `transport/health` `inbound_unreachable` report (when you know your inbound path is
+  broken) stays valid and is shown as an extra signal; it is not a substitute for the declaration.
+- **Only knocks from the public internet count as proof.** The framework's door recognises them by
+  a header the door's tunnel adds (`public_origin_header:` in the `webhook-ingress` capability's
+  config; Tailscale Funnel adds `Tailscale-Funnel-Request`). Only a POST/PUT/PATCH that reached the
+  framework over loopback (the tunnel runs on the same machine) and carries the header counts: a
+  GET (scanner, challenge), a request from the LAN, or a self-knock that does not come back through
+  the public edge is never proof. The door removes the header before it forwards a knock to you, so
+  you never see it and can never replay a real knock that carries it. A door that declares no header
+  proves nothing: a `test_knock` connector then shows red and says so. **`test_knock` MUST ask the
+  provider to send the knock; never send it yourself.** Residuals, accepted: on a setup where the
+  public URL, requested from inside the machine, goes out through the public edge (no MagicDNS, a
+  cloudflared or own-proxy door), a self-POST to the public URL comes back with the marker and counts
+  — it would prove the door, not the provider's subscription, so never do it; and deliberate forging
+  of the header by a process on the machine itself.
+- **Verify every knock.** `transport/webhook` must check the provider's signature (or secret) and
+  answer a non-2xx (401/403) to a knock that does not carry it.
+- **The certificate run is offline.** The framework starts the connector with the environment
+  variable `TRANSPORT_CONFORMANCE=1` (the only cert signal there is). It has no network and no
+  secrets, so a declared `test_knock` / `provider_report` tool must answer at once, in the schema's
+  shape, without contacting anyone (`{ "requested": false, "detail": "certificate run" }`,
+  `{ "lastDeliveryOk": null }`). The cert's tool probe proves only the SHAPE of that answer; it
+  cannot prove the tool really asks the provider (the live test knock does). Detect cert mode ONLY from
+  `TRANSPORT_CONFORMANCE=1`, never from traffic or anything a request can carry, and never let a
+  cert-mode branch be reachable in a live run: a "cert" answer that a live request can trigger is
+  a way to fake health.
+- Certification fails (probes `inbound-proof`, `inbound-proof-tool`, `inbound-unsigned-knock`): `upstream: webhook` without `ingress: webhook`;
+  `inbound_proof` not declared; a declared `test_knock` / `provider_report` that does not advertise
+  its tool, or whose answer (called once, offline) throws, hangs or does not match the shape above;
+  no `transport/webhook` tool; and a `transport/webhook` that answers 2xx to an unsigned POST (sent
+  with no signature header of any scheme). The unsigned probe cannot prove that a SIGNED knock is
+  accepted (that needs the provider's secret, which a certificate run does not have): that part
+  stays proven by the live test knock. A webhook connector certified before contract 0.2 keeps
+  running, but shows red "can't prove messages reach it yet — it needs updating" until it declares one.
 
 ## `upstream: push` (gateway/websocket) — the coupled triple
 A push-upstream connector (Discord gateway class) MUST declare all three together:

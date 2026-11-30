@@ -113,10 +113,10 @@ class of bug that once caused a live incident on a sibling connector:
 to go silently half-open, and (via the door abstraction) no local listener either. This connector
 still **advertises `transport/health` VOLUNTARILY** for:
 
-1. **Process liveness.** A webhook connector via the door has no listener/socket to be "down", so
-   `upstreamConnected` is simply the process being alive to answer (always `true` here). A dead
-   process can't answer at all → MCP ping/spawn failure is the framework's recycle trigger, not a
-   health flag.
+1. **Whether LINE can really deliver** (superseded "process liveness" — see §16). "Process up" is not
+   "connected": `upstreamConnected` carries the last verdict of LINE's own webhook-endpoint test (at
+   start and hourly). A dead process can't answer at all → MCP ping/spawn failure is still the
+   framework's recycle trigger, not a health flag.
 2. **Inbound counters** (`inboundReceived`/`inboundEnqueued`) → arms the framework's silent-drop
    net AND the cert temporal-contract probe (§3).
 
@@ -275,7 +275,9 @@ door and `transport/send` echoes into the drain queue (`from := to`); media hand
 JSON-only with ids INTACT (matching the sibling pattern — this is what the `render:images`
 conformance probe tests). This certifies the wire shape, render carry, cursor temporal contract,
 and honest-degrade WITHOUT secrets or network. A live send to a non-deliverable target
-(`/^[UCR][0-9a-fA-F]{32}$/`) drops loudly (never a fake echo).
+(`/^[UCR][0-9a-fA-F]{32}$/`) drops loudly (never a fake echo). Exception, by contract: the
+`transport/test_knock` cert answer keys ONLY on `TRANSPORT_CONFORMANCE=1` — never on `isCertRun()`'s
+other signals — so a live request can never trigger it (§16).
 
 ## 13. Parity ledger — shipped, degraded, framework gaps
 
@@ -337,3 +339,38 @@ and documents it as a genuine framework gap — it never fakes a capability.
 - **Outbound stickers / quick reply / Flex messages** — blocked on the framework contract
   extensions described in §13; the connector side (building LINE JSON) is straightforward once
   the framework exposes the intent.
+
+## 16. Connector contract 0.2 — inbound proof, real inbound check, start-up wait
+
+A webhook connector can look healthy while LINE's knocks never arrive: the process runs, but the
+public door is closed, or a tunnel drops most connections, and one lucky test try passes. So health
+no longer says "connected" just because the process answers, and the framework no longer takes the
+connector's word: it proves reachability at its own door (`../../CONTRACT.md`, *`inbound_proof`*).
+
+- **`inbound_proof: test_knock` + `transport/test_knock`** (`src/test-knock.ts`). The tool asks LINE's
+  "test webhook endpoint" API (`POST /v2/bot/channel/webhook/test`, body `{}` so LINE tests the address
+  it actually holds) and answers `{ requested, detail? }` within 12 s (under the framework's 15 s).
+  `requested:true` only when LINE took the request; LINE's own failure reason goes in `detail` in plain
+  words. A failed call (no token, 401/403/429/5xx, network, timeout) → `requested:false` + the cause.
+  The connector **never knocks on the door itself** — the framework counts only knocks that come back
+  through the public edge, and a self-knock would prove the door, not LINE's subscription.
+- **Certificate-run answer.** Only under `TRANSPORT_CONFORMANCE=1` (never traffic, a latched loopback
+  or missing secrets) the tool answers `{ requested:false, detail:"certificate run" }` at once with no
+  network. A cert branch a live request could reach would be a way to fake health.
+- **LINE's test knock is accepted, not enqueued.** It is a signed POST with an empty `events` array:
+  `transport/webhook` verifies the signature on the raw bytes and answers 200 without enqueueing
+  anything (an unsigned or wrongly-signed knock is still 401).
+- **Real inbound check** (`src/inbound-check.ts`). At start and hourly the connector reads the address
+  LINE holds and runs LINE's test; health reports `inbound_unreachable` with a plain cause when LINE
+  cannot reach the door, the webhook switch is off or LINE holds another address; `credential` /
+  `transient` when the check itself could not run (re-tried after 10 min). One log line per state
+  change. This stays an extra signal beside the framework's own proof, never a substitute for it.
+- **Start-up wait.** After an agent restart the connector can start before the agent's web service
+  behind the door is listening; LINE's test then hits a door with nothing behind it and gets a 502.
+  Before the first check only, the connector polls the local service with a read-only loopback `GET`
+  (every 3 s, up to 5 min; never `/hook`, never the public hostname, so it can never count as a
+  knock). A 502/503/504 in LINE's test answer, or a wait that runs out, is reported as "the public door
+  was not answering yet" (`transient`) — never as LINE's fault.
+- **Tests:** `npx tsx --test src/test-knock.test.ts src/inbound-check.test.ts src/webhook-knock.test.ts`
+  (fake LINE via an injected `fetch`; the webhook test drives the real server over MCP in a
+  certificate run with a stand-in secret — no network). No new packages.
