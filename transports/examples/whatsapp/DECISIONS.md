@@ -202,3 +202,42 @@ chain: the library's `handleRedirects` records the (already absolute) `Location`
 on it. The thumbnail URL of the final page keeps its own separate private-address guard.
 
 Not changed: the send path, the thumbnail rules and the never-throws / never-delays guarantees.
+
+---
+
+## Sign-in refused with 405: announce the live WhatsApp Web version
+
+**The bug.** A registered, previously linked session was closed by WhatsApp within seconds of every
+reconnect with `statusCode=405` (not a logout 401, not a conflict 440), on every attempt, for hours —
+and again after a full restart. `getWaVersion()` took the announced WhatsApp Web version from
+`fetchLatestBaileysVersion()`, i.e. the version file in the Baileys GitHub repository. That file lags
+behind what WhatsApp serves: it said `2.3000.1043857760` while WhatsApp's own web client was at
+`2.3000.1056616254`. WhatsApp turns away clients that announce an outdated version, and a 405 at
+sign-in is the widely reported symptom. Separately, both Baileys version helpers **never throw** on a
+failed fetch — they resolve to Baileys' bundled version with `isLatest: false` and an `error` field —
+so the old `try/catch` → hard-coded fallback path could never run; a failed fetch silently announced
+the bundled version.
+
+**The fix, in one place.** The choice is now the dependency-free `src/wa-version.ts`
+(tested by `src/wa-version.test.ts`, fetches stubbed); `server.ts` only passes the two Baileys helpers in.
+
+- Order of sources: (1) the live WhatsApp Web version (`fetchLatestWaWebVersion`, which reads WhatsApp's
+  own web client), (2) the Baileys repository version (`fetchLatestBaileysVersion`), (3) the hard-coded
+  `FALLBACK_WA_VERSION` (value unchanged: `2.3000.1033846690`).
+- A source counts only when `isLatest === true`, there is no `error`, and the version is exactly three
+  non-negative integers with a revision > 0; otherwise the next source is tried.
+- Each fetch has a 5 s timeout (`VERSION_FETCH_TIMEOUT_MS`): an `AbortSignal` is passed, and a race timer
+  also cuts off a helper that ignores it, so the worst case adds about 10 s before a reconnect — never a stall.
+- One log line says which version is announced and from which source (plus the reasons an earlier source
+  was skipped).
+- `getWaVersion()` is called inside `startSocket()`, which every reconnect goes through, so the version is
+  re-resolved on each attempt: a version that goes stale while the connector runs heals on the next
+  reconnect without a restart. No caching was added.
+
+**Result.** In a production deployment of this change, the connector announced the live version and
+signed in on the first attempt after about 200 consecutive 405 refusals, with none since. The stale
+version is the likely cause rather than a proven one: if a sign-in is still refused with 405 while the
+live version is being announced, this explanation does not hold.
+
+Not changed: `Browsers.ubuntu('Chrome')`, reconnect count and backoff (`close-policy.ts`), keepalive /
+watchdog, registration gating, link previews, auth/session files, dependencies (none added or upgraded).
