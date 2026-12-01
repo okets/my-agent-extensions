@@ -49,6 +49,7 @@ import baileysPkg, {
   makeCacheableSignalKeyStore,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   proto,
   type WASocket,
@@ -90,6 +91,9 @@ import { pairingMethodPrompts } from './pairing-prompts.js'
 import { decideSendRoute } from './send-policy.js'
 // Outbound link previews (built here, not by Baileys: timeouts, private-address refusal, no-picture step-down).
 import { buildLinkPreview, extractFirstUrl, warmLinkPreview } from './link-preview.js'
+// Which client version to announce at sign-in: live WhatsApp Web → Baileys repo → hard-coded fallback
+// (2026-12-01, the 405-at-sign-in fix). Pure + unit-tested in wa-version.test.ts.
+import { resolveWaVersion, describeWaVersion, type WaVersion } from './wa-version.js'
 
 // CJS interop: `qrcode`'s API lands on `.default` under ESM. Narrow to just the `toBuffer` we use.
 const qrcode = ((qrcodePkg as unknown as { default?: unknown }).default ?? qrcodePkg) as {
@@ -845,16 +849,17 @@ async function handleMessagesUpdate(updates: BaileysEventMap['messages.update'])
 }
 
 // ── Live socket lifecycle ───────────────────────────────────────────────────────────────────
-async function getWaVersion(): Promise<[number, number, number]> {
-  // Fallback to a known-working version if the dynamic fetch fails (ported from plugin.ts).
-  const FALLBACK_VERSION: [number, number, number] = [2, 3000, 1033846690]
-  try {
-    const { version } = await fetchLatestBaileysVersion()
-    return version as [number, number, number]
-  } catch {
-    console.warn(`[whatsapp] version fetch failed; using fallback ${FALLBACK_VERSION.join('.')}`)
-    return FALLBACK_VERSION
-  }
+async function getWaVersion(): Promise<WaVersion> {
+  // 2026-12-01: WhatsApp closes a sign-in with 405 when the announced client version is stale, and the
+  // Baileys repository file lags behind what WhatsApp serves. Ask WhatsApp itself first; the repo
+  // version, then the hard-coded fallback, only when the one before fails (each fetch time-boxed).
+  // Runs on every startSocket, so each reconnect re-resolves the version — no restart needed.
+  const r = await resolveWaVersion({
+    fetchLive: ({ signal }) => fetchLatestWaWebVersion({ signal }),
+    fetchRepo: ({ signal }) => fetchLatestBaileysVersion({ signal }),
+  })
+  console.warn(describeWaVersion(r))
+  return r.version
 }
 
 async function startSocket(): Promise<void> {
