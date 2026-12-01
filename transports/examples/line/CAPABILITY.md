@@ -20,6 +20,11 @@ upstream: webhook
 # The connector owns NO local listener and NO funnel — the public door is the `webhook-ingress`
 # capability's job (§3.6: connectors NEVER touch host networking or bind public listeners).
 ingress: webhook
+# inbound_proof: test_knock (connector contract 0.2) — LINE's Messaging API has a "test webhook endpoint"
+# call (POST /v2/bot/channel/webhook/test — the console's Verify button) that makes LINE ITSELF send a
+# signed test knock to the webhook address it holds. The connector's `transport/test_knock` tool only asks
+# LINE to do that (never knocks on the door itself); the framework then watches its own door for the knock.
+inbound_proof: test_knock
 # NO upstream_self_window_ms: a webhook connector has no keepalive cadence to heartbeat and, via the
 # door abstraction, no local listener to be "down". transport/health is advertised VOLUNTARILY for the
 # inbound counters only; lastUpstreamActivityMs is DELIBERATELY OMITTED so an idle webhook (normal
@@ -161,7 +166,7 @@ drop late replies. `from == to` (the same `userId` the connector received), exac
 ## Contract invariants encoded
 
 - **Control-plane only:** speaks `transport/send`, `transport/drain`, `transport/typing`,
-  `transport/health`, and emits the `notifications/transport/message_available` wakeup +
+  `transport/health`, `transport/webhook`, `transport/test_knock`, and emits the `notifications/transport/message_available` wakeup +
   `notifications/transport/needs_attention` (`logged_out` on a 401 revoked token). Never bytes on
   the wire, never unprompted push.
 - **Cursor durability (zero-loss within the process):** a connector-owned **monotonic INTEGER** cursor
@@ -172,11 +177,38 @@ drop late replies. `from == to` (the same `userId` the connector received), exac
   the only reclaim path is the bounded-backlog cap, which never evicts an un-acked entry (warns loudly
   if forced). A stale cursor high-water self-re-anchors loudly. `inboundEnqueued` counts drainable
   pushes exactly (the framework's silent-drop net + the cert temporal probe compare against it).
-- **`transport/health` (voluntary — webhook is exempt from the mandate):** a webhook connector via the
-  door has **no local listener and no provider socket** to be "down", so health simply reports the
-  process is up (`upstreamConnected:true`) alongside the `inboundReceived`/`inboundEnqueued` counters
-  that arm the framework's silent-drop net + the cert temporal-contract probe. `lastUpstreamActivityMs`
-  is omitted so an idle webhook never reads as stale; no `upstream_self_window_ms` is declared.
+- **`transport/health` (voluntary — webhook is exempt from the mandate) reports whether LINE can really
+  deliver:** "process up" is not "connected". At start and then once an hour
+  (`src/inbound-check.ts`) the connector asks LINE, with its own access token, for the webhook address LINE
+  holds (`GET /v2/bot/channel/webhook/endpoint`) and runs LINE's own **test webhook endpoint** call
+  (`POST /v2/bot/channel/webhook/test`) — read-only toward LINE, never changes the address, never messages
+  anyone. Verdict → health: LINE reaches the door, the switch is on and the address is
+  `${WEBHOOK_PUBLIC_BASE}/line` → `upstreamConnected:true`; LINE cannot reach it, the switch is off, or LINE
+  holds another address → `{upstreamConnected:false, reason:'inbound_unreachable', detail:'LINE cannot reach
+  me: …'}` (the framework shows the cause, never recycles, and its pager tells the owner once per
+  incident); the check could not run → token rejected (401) `reason:'credential'`, LINE's API unreachable or
+  refusing `reason:'transient'` (detail "Could not check whether LINE can reach me: …"; re-tried after 10 min).
+  Before the first verdict lands (seconds after start) and in cert/echo runs (no network) it answers as before.
+  One log line per state change, never per check. `lastUpstreamActivityMs` stays omitted (an idle webhook is
+  normal); the `inboundReceived`/`inboundEnqueued` counters still arm the silent-drop net + cert cursor proof.
+- **Start-up wait — a door with nothing behind it is never LINE's fault:** before the FIRST check only,
+  the connector waits (every 3 s, up to 5 min) until the agent's own web service behind the public door
+  answers a read-only loopback `GET` (`MEDIA_ENDPOINT` when it is loopback, else `127.0.0.1:${PORT}`;
+  never a `/hook` path, never the public hostname — so the probe can never count as a knock). A door that
+  answers LINE's test with 502/503/504, or a wait that runs out, is reported as "the public door was not
+  answering yet" (`reason:'transient'`, re-tried after 10 min) — never as `inbound_unreachable`. Other
+  LINE-side causes (switch off, wrong address, could not connect) keep their meaning.
+- **`inbound_proof: test_knock` (connector contract 0.2):** `transport/test_knock` (no arguments) asks
+  LINE to send a signed test knock to the webhook address it holds (`POST /v2/bot/channel/webhook/test`
+  with `{}`; `src/test-knock.ts`) and answers `{ requested, detail? }` within 12 s (the framework allows
+  15 s): `requested:true` when LINE took the request (LINE's own failure reason, if any, in plain words in
+  `detail`); `requested:false` + the cause when the call itself failed (no token, 401/403/429/5xx, network,
+  timeout). It **never knocks on the door itself**. LINE's test knock is a signed POST with an empty
+  `events` array: `transport/webhook` verifies the signature and answers 200 without enqueueing anything,
+  so the owner never sees it as a message. **Certificate run:** only when `TRANSPORT_CONFORMANCE=1` is set
+  (never inferred from traffic, a loopback send or missing secrets) it answers at once
+  `{ requested:false, detail:"certificate run" }` with no network.
+  Stand-in tests: `npx tsx --test src/test-knock.test.ts src/inbound-check.test.ts src/webhook-knock.test.ts`.
 - **Roles are binding-derived:** `roles:` is the CEILING (`dedicated`). The effective role/trust is
   derived framework-side from the owner-binding; the connector never reads a role from frontmatter and
   never declares a singular `role:`.
@@ -208,7 +240,9 @@ When `LINE_CHANNEL_ACCESS_TOKEN`/`LINE_CHANNEL_SECRET` are absent (the conforman
 OR the explicit `TRANSPORT_CONFORMANCE` cert env is set, the connector runs in ECHO/cert mode: it holds
 **no** secret and `transport/send` echoes the message straight into the drain queue (`from := to`) with a
 connector-owned numeric cursor. A `media` handle is DEGRADED to a bracketed placeholder (text-only
-build). This certifies the wire shape, the render carry, the cursor temporal contract, and the
+build). `transport/test_knock` answers `{ requested:false, detail:"certificate run" }` only under the
+explicit `TRANSPORT_CONFORMANCE=1` env (see *Contract invariants*). This certifies the wire shape, the
+render carry, the cursor temporal contract, the inbound-proof tool's answer shape, and the
 honest-degrade path WITHOUT secrets, a door, or any network — the offline cert stays deterministic
 (`docs/design/webhook-ingress.md` §3.5: a webhook connector certifies fully offline; the live door is
 needed only for the real provider handshake).
