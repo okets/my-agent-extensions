@@ -54,8 +54,8 @@
  * staged via the framework's by-handle media substrate (PUT/GET /api/media via MEDIA_ENDPOINT /
  * MEDIA_TOKEN) — the EXACT same mechanism as the Telegram, WhatsApp, and Discord sibling connectors.
  * Only the JSON MediaHandle ever crosses the MCP wire; bytes never ride the wire.
- * Audio handles are NOT marked ptt (contract 0.3: LINE's audio message has no voice-recording mark, so
- * the connector does not call it a voice note). Location renders to text; sticker
+ * Audio handles (LINE message type "audio", the app's microphone) are marked ptt:true so the framework's
+ * inbound-media router runs STT; type "file" never is (contract 0.3). Location renders to text; sticker
  * degrades honestly (LINE sticker binaries are proprietary and have no portable media).
  * LINE webhook responses must be delivered within ~1 second, so media downloads are FIRE-AND-FORGET
  * (void+catch): the webhook tool returns {status:200} immediately; the async download/stage/enqueue
@@ -79,6 +79,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { isVoiceMessageType } from './voice-mark.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -927,9 +928,11 @@ async function processOneMediaEvent(task: MediaEventTask): Promise<void> {
       // LINE audio duration is in milliseconds; the framework/Deepgram expect seconds on the handle.
       const durationMs = typeof msg.duration === 'number' ? msg.duration : undefined
       const durationSec = durationMs !== undefined ? Math.round(durationMs / 1000) : undefined
-      // Contract 0.3: NO ptt. LINE's audio message carries no voice-recording mark (id, duration,
-      // contentProvider only), so the connector does not call it a voice note.
+      // Contract 0.3: ptt follows LINE's own message type. Type "audio" is what the LINE app's microphone
+      // sends (an attached file arrives as type "file", which never gets ptt), so it is marked as a voice
+      // note and the framework transcribes it.
       const handle = await downloadLineMediaToHandle(messageId, 'audio', {
+        ...(isVoiceMessageType(msg.type) ? { ptt: true } : {}),
         ...(durationSec !== undefined ? { duration: durationSec } : {}),
       })
       if (handle) {

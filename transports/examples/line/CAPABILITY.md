@@ -137,10 +137,9 @@ console "Verify" button) returns **200** cleanly.
   framework's media endpoint (`PUT /api/media`, `MEDIA_ENDPOINT`/`MEDIA_TOKEN`), enqueued as a
   `WireInbound` with a `media: [MediaHandle]` array — the **exact same by-handle mechanism** as the
   Telegram, WhatsApp, and Discord sibling connectors. Bytes never cross the MCP wire.
-- **Inbound audio (WIRED, increment 2):** fetched and staged as above; handle carries `kind:'audio'`
-  and **no `ptt`** (contract 0.3: LINE's audio message object has only `id`, `duration` and
-  `contentProvider`; nothing says it is a voice recording, so it is not marked as one and the
-  framework does not run its voice-note path on it).
+- **Inbound audio / voice (WIRED, increment 2 → STT):** fetched and staged as above; handle carries
+  `kind:'audio'`, `ptt:true` (LINE message type `audio` is what the LINE app's microphone sends), so the
+  framework routes it to the `audio-to-text` capability. An attached file (type `file`) never gets `ptt`.
 - **Inbound location (WIRED, increment 2):** rendered to a concise text string
   `[location: title — address (lat, lon)]` — no binary, pure text.
 - **Stickers (INBOUND — increment 4):** LINE sticker events carry `packageId`, `stickerId`, and
