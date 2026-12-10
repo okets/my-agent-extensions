@@ -261,3 +261,13 @@ open yet.
 - A logged-out close keeps `reason: logged_out` and is never reported as `transient`.
 
 Not changed: close decisions, backoff, watchdog, pairing.
+
+## Chat contract 0.3 (v1.1.0)
+
+Declares `contract_type: chat`, `contract_version: "0.3"`, `forward_mark: marked`.
+
+- **Typings check** (installed `@whiskeysockets/baileys` 7.0.0-rc13, `WAProto/index.d.ts`): `IContextInfo.isForwarded?: boolean|null` (and `forwardingScore?: number|null`) exist; `contextInfo` sits on the message-type object (`extendedTextMessage`, `imageMessage`, `audioMessage`, `documentMessage`, `videoMessage`, ...), not on the top-level message; `IAudioMessage.ptt?: boolean|null` exists.
+- **Forward:** `forwarded: true` only when a message-type object carries `contextInfo.isForwarded === true` (`src/inbound-marks.ts`, one wrapper level searched for `documentWithCaptionMessage` and similar). `forwardingScore` alone is not the service's mark and is ignored; so is `messageContextInfo`.
+- **File name:** the offline-degrade path wrote `[document: <file name>]` into `content`; it now writes `[document]`. The name still travels in the media handle's `caption` when the file is stored.
+- **Voice:** `ptt: true` only from `audioMessage.ptt === true`; unchanged, already compliant.
+- **Group mark:** `groupId` is the group JID (`...@g.us`) for any group message, and on edits from `messages.update`. Direct chats set none.

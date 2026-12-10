@@ -84,6 +84,7 @@ import {
 // "up" (CRIES-WOLF affordance). `wsReadyStateFromClient` maps Baileys rc13's `sock.ws` getters
 // (isOpen/isClosing/isClosed) to a WS_* readyState (the raw `sock.ws.readyState` is dead on rc13).
 import { computeUpstreamHealth, wsReadyStateFromClient, type HealthReason } from './health.js'
+import { isForwardedWaMessage } from './inbound-marks.js'
 import { pairingMethodPrompts } from './pairing-prompts.js'
 // Pure, dependency-free outbound send-routing decision (S1.3 (a)+(b)). Distinguishes an explicit
 // cert/echo run (loopback) from a LIVE send; a LIVE non-deliverable target is DROPPED loudly, never
@@ -145,6 +146,10 @@ interface WireInbound {
   providerMessageId?: string
   targetMessageId?: string
   emoji?: string
+  /** Contract 0.3: true ONLY when WhatsApp marks the message forwarded (`contextInfo.isForwarded`). */
+  forwarded?: boolean
+  /** Contract 0.3: the group chat JID for a group message; absent means a direct chat. */
+  groupId?: string
 }
 
 // ── Onboarding artifacts (M10.5 interactive handshake; §1 NO BYTES ON THE WIRE) ──────────────
@@ -628,6 +633,8 @@ async function handleUpsert(upsert: BaileysEventMap['messages.upsert']): Promise
           content: degradeContent('media', ''),
           timestamp: Date.now(),
           ...(msg.key?.id ? { providerMessageId: msg.key.id } : {}),
+          ...(remoteJid?.endsWith('@g.us') ? { groupId: remoteJid } : {}),
+          ...(isForwardedWaMessage(msg.message as never) ? { forwarded: true } : {}),
         })
       }
       console.warn(`[whatsapp] ingest error: ${e instanceof Error ? e.message : String(e)}`)
@@ -657,6 +664,9 @@ async function ingestMessage(msg: WAMessage): Promise<void> {
     from,
     timestamp,
     ...(providerMessageId ? { providerMessageId } : {}),
+    // Contract 0.3: the group mark, and the service's own forward mark (never guessed from the text).
+    ...(isGroup ? { groupId: remoteJid } : {}),
+    ...(isForwardedWaMessage(m as never) ? { forwarded: true } : {}),
   }
 
   // ── Reaction ──────────────────────────────────────────────────────────────────────────────
@@ -744,7 +754,8 @@ async function ingestMessage(msg: WAMessage): Promise<void> {
       if (fileName) handle.caption = handle.caption ?? fileName
       enqueue({ ...base, content: caption, media: [handle] })
     } else {
-      enqueue({ ...base, content: degradeContent(fileName ? `document: ${fileName}` : 'document', caption) })
+      // 0.3: never the sender's file name in content
+      enqueue({ ...base, content: degradeContent('document', caption) })
     }
     void markRead(msg)
     return
@@ -841,6 +852,7 @@ async function handleMessagesUpdate(updates: BaileysEventMap['messages.update'])
         kind: 'edit',
         providerMessageId: targetId,
         targetMessageId: targetId,
+        ...(from.endsWith('@g.us') ? { groupId: from } : {}),
       })
     } catch (e) {
       console.warn(`[whatsapp] messages.update edit decode error: ${e instanceof Error ? e.message : String(e)}`)
