@@ -52,6 +52,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { isForwardedFrame, forwardSnapshots, isVoiceMessageFlag, type SnapshotMessage } from './inbound-marks.js'
 import {
   computeGatewayHealth,
   shouldForceClose,
@@ -195,8 +196,7 @@ function isImageAttachment(att: DiscordAttachment): boolean {
 
 /** True iff this Discord attachment is AUDIO — a true voice memo (`isVoiceMemo`, from the message
  *  IS_VOICE_MESSAGE flag) OR a plain audio file (by content_type `audio/*`, else by extension). Feature 3
- *  routes ALL audio through STT (kind:'audio' + ptt:true) so the transcript reaches the brain as text with
- *  the voice-mode hint — matching how WhatsApp marks a voice note (`isVoiceNote`). */
+ *  routes audio as kind:'audio'; only a true voice memo (IS_VOICE_MESSAGE flag) is also marked ptt:true (contract 0.3). */
 function isAudioAttachment(att: DiscordAttachment, isVoiceMemo: boolean): boolean {
   if (isVoiceMemo) return true
   if (att.content_type && att.content_type.startsWith('audio/')) return true
@@ -220,7 +220,7 @@ function mimeForAttachment(att: DiscordAttachment, isImage: boolean): string {
  *  after the PUT, exactly like telegram's `msg.document.file_name`; NOT sent as an HTTP header, where
  *  arbitrary unicode/newlines would break). Best-effort: any failure (no media token, download/PUT error,
  *  a 413 over the framework media body limit) returns null so the caller degrades HONESTLY (an `[image]`
- *  or `[attachment: filename]` placeholder rides `content`) and never silently drops. */
+ *  or `[attachment]` placeholder rides `content`) and never silently drops. */
 async function downloadAttachmentToHandle(att: DiscordAttachment, isVoiceMemo = false): Promise<MediaHandle | null> {
   // NOTE: every failure here is logged to stderr (console.warn) with the concrete reason so an inbound
   // media degrade — image OR file OR audio — is never a silent mystery. The prior bare `catch {}` swallowed
@@ -257,7 +257,9 @@ async function downloadAttachmentToHandle(att: DiscordAttachment, isVoiceMemo = 
       // Every audio attachment is routed as PTT so a plain audio file is also transcribed (never a
       // silent drop into an unconsumed audioAttachment). Discord voice memos also carry `duration_secs`.
       handle.kind = 'audio'
-      handle.ptt = true
+      // Contract 0.3: ptt only for a recording Discord itself calls a voice message (IS_VOICE_MESSAGE).
+      // A plain audio file is still an audio handle but is no longer marked as a voice note.
+      if (isVoiceMemo) handle.ptt = true
       if (typeof att.duration_secs === 'number' && att.duration_secs > 0) {
         handle.duration = att.duration_secs
       }
@@ -282,12 +284,13 @@ async function downloadAttachmentToHandle(att: DiscordAttachment, isVoiceMemo = 
 }
 
 /** Honest-degrade placeholder for one attachment that couldn't be stored/forwarded — `[image]` for an
- *  image, `[voice message]` for a voice memo / audio, `[attachment: filename]` for a non-image file. Never
+ *  image, `[voice message]` for a voice memo / audio, `[attachment]` for a non-image file (no file name, contract 0.3). Never
  *  a silent drop (a dropped voice note must never look like the bot ignored the user). */
 function degradePlaceholder(att: DiscordAttachment, isVoiceMemo = false): string {
   if (isImageAttachment(att)) return '[image]'
   if (isAudioAttachment(att, isVoiceMemo)) return '[voice message]'
-  return `[attachment: ${att.filename ?? 'file'}]`
+  // Contract 0.3: never the sender's file name in `content` (a name someone else chose would read as his sentence).
+  return '[attachment]'
 }
 
 // ── Media (S4 handle substrate, §1 NO BYTES ON THE WIRE — Phase 2 feature 1: images) ─────────
@@ -326,6 +329,8 @@ interface WireInbound {
   targetMessageId?: string
   /** For kind:'reaction' — the unicode emoji name (`d.emoji.name`). */
   emoji?: string
+  /** Contract 0.3: true ONLY when Discord marks the message a forward (`message_reference.type` 1). */
+  forwarded?: boolean
 }
 
 // ── Cert-run detection ─────────────────────────────────────────────────────────────────────
@@ -1075,6 +1080,8 @@ function onDispatch(type: string, d: unknown): void {
       timestamp?: string
       attachments?: DiscordAttachment[]
       flags?: number
+      message_reference?: { type?: number } | null
+      message_snapshots?: Array<{ message?: SnapshotMessage }> | null
     }
     // DM-first: only messages with NO guild_id (a DM channel) from a non-bot author that is not us.
     if (msg.guild_id) return
@@ -1093,13 +1100,24 @@ function onDispatch(type: string, d: unknown): void {
     // voice memo (vs a plain audio-file attachment). The flag rides the MESSAGE_CREATE frame in the bot's
     // OWN DMs with NO extra gateway intent (like image/file attachment metadata — VERIFY live). When set,
     // the single audio attachment is treated as a voice note; a plain audio file is still transcribed too.
-    const isVoiceMemo = typeof msg.flags === 'number' && (msg.flags & (1 << 13)) !== 0
+    const isVoiceMemo = isVoiceMessageFlag(msg.flags)
     // MESSAGE_CONTENT intent is NOT required to receive attachment metadata on the bot's own DMs; the
     // attachments[] array is present on the frame. VERIFY live — if it arrives empty here, the fix is to
     // enable MESSAGE_CONTENT and it is surfaced, never silently dropped (see the degrade below). Phase 2
     // feature 2: ALL attachment kinds (image OR non-image file) are carried by-handle — no per-kind
     // filter, no parallel pipeline. Each attachment either becomes a MediaHandle or an honest placeholder.
-    const attachments = Array.isArray(msg.attachments) ? msg.attachments : []
+    // Contract 0.3 (forward): a forwarded message's text and files arrive in `message_snapshots`, NOT in the
+    // top-level content/attachments. Carry them, each attachment group with its OWN voice flag.
+    const forwarded = isForwardedFrame(msg)
+    const snapshots = forwardSnapshots(msg)
+    const attachmentGroups: Array<{ atts: DiscordAttachment[]; voice: boolean }> = [
+      { atts: Array.isArray(msg.attachments) ? msg.attachments : [], voice: isVoiceMemo },
+      ...snapshots.map((sn) => ({
+        atts: Array.isArray(sn.attachments) ? (sn.attachments as DiscordAttachment[]) : [],
+        voice: isVoiceMessageFlag(sn.flags),
+      })),
+    ]
+    const snapshotText = snapshots.map((sn) => (typeof sn.content === 'string' ? sn.content : '')).filter(Boolean)
 
     // Route EVERY enqueue through the serial chain so arrival-order ≡ cursor-order even across a media
     // download await (a later text frame can't overtake an earlier file/image frame). The cursor is still
@@ -1110,13 +1128,15 @@ function onDispatch(type: string, d: unknown): void {
         const handles: MediaHandle[] = []
         const degradeNotes: string[] = []
         // Preserve attachment order: a successful download yields a handle, a failure yields an honest
-        // placeholder ([image] / [attachment: filename]) — never a silent drop, for images AND files.
-        for (const att of attachments) {
-          const h = await downloadAttachmentToHandle(att, isVoiceMemo)
-          if (h) handles.push(h)
-          else degradeNotes.push(degradePlaceholder(att, isVoiceMemo))
+        // placeholder ([image] / [attachment]) — never a silent drop, for images AND files.
+        for (const group of attachmentGroups) {
+          for (const att of group.atts) {
+            const h = await downloadAttachmentToHandle(att, group.voice)
+            if (h) handles.push(h)
+            else degradeNotes.push(degradePlaceholder(att, group.voice))
+          }
         }
-        let content = baseContent
+        let content = [baseContent, ...snapshotText].filter(Boolean).join('\n')
         if (degradeNotes.length > 0) {
           const note = degradeNotes.join('\n')
           content = content ? `${content}\n${note}` : note
@@ -1128,6 +1148,7 @@ function onDispatch(type: string, d: unknown): void {
           timestamp,
           providerMessageId,
           ...(handles.length > 0 ? { media: handles } : {}),
+          ...(forwarded ? { forwarded: true } : {}),
         })
       })
       .catch((e) => {

@@ -1,6 +1,6 @@
 {
   "name": "discord",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Self-contained Discord (gateway WSS) transport connector — generic drop-in path, DM-first.",

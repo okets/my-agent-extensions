@@ -210,3 +210,13 @@ handle carry but NOT live-proven end-to-end by the offline cert alone** (the off
 and cannot reach Discord's API), so outbound fidelity is declared conservatively as "native voice message
 preferred, audio-attachment fallback" — the live voice round-trip is the operator's QA step. If a future gate
 wants the native envelope proven before the flag flips, that is a live-QA follow-up, not a code change.
+
+## D16 — Chat contract 0.3 (v1.1.0)
+
+Declares `contract_type: chat`, `contract_version: "0.3"`, `forward_mark: marked`.
+
+- **Typings check:** this connector speaks the Discord gateway over a plain WebSocket and installs no Discord library, so there are no installed typings to read. Field names come from Discord's API reference: `message_reference.type` (0 DEFAULT, 1 FORWARD), `message_snapshots[].message` (a partial message with `content`, `attachments`, `flags`), and `flags` bit `IS_VOICE_MESSAGE = 1<<13`. Not verified against a live gateway frame in this change; the logic is covered by `src/inbound-marks.test.ts`. Live check owed: that a forward's snapshot rides the DM `MESSAGE_CREATE` frame under the existing intents.
+- **Forward:** `forwarded: true` only when `message_reference.type === 1`. The forwarded text and files are read from `message_snapshots` (the top-level `content` of a forward is empty), the text appended after any text the forwarder typed, and each snapshot's attachments are carried like ordinary ones. A reply (`type` 0) is never marked.
+- **File name:** the degrade placeholder `[attachment: <file name>]` is now `[attachment]`. The name still travels in the media handle's `caption` when the file is stored.
+- **Voice:** `ptt: true` is now set only when the message (or, in a forward, the snapshot) carries the `IS_VOICE_MESSAGE` flag. Before, every audio attachment was marked `ptt`, so a plain audio file was treated as a voice note; it is now a plain `audio` handle. Consequence: a plain audio file no longer gets the voice-mode reply.
+- **Group mark:** none set. The connector is DM-first and returns early on any frame with a `guild_id`, so no guild message reaches the owner. A group DM (channel type 3) has no `guild_id` and the message frame does not say its channel type, so it cannot be told apart here; it would arrive as a direct message. Open point for the next live check.
