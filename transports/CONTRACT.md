@@ -1,4 +1,4 @@
-# Transport Connector Contract (backend-agnostic)
+# Transport Connector Contract (backend-agnostic), version 0.3
 
 A transport connector is a SELF-CONTAINED folder the framework discovers, installs, supervises,
 and certifies. It speaks ONLY the MCP control plane — never bytes, never unprompted push.
@@ -8,6 +8,7 @@ and certifies. It speaks ONLY the MCP control plane — never bytes, never unpro
 <connector>/
   CAPABILITY.md        # frontmatter: interface: transport, backend, roles (CEILING only),
                        #   session_held, requires.env, style{}, onboarding[], template_version, provenance,
+                       #   contract_type: chat, contract_version: "0.3" (quoted text), forward_mark (required from 0.3),
                        #   inbound_proof (required when ingress: webhook — contract 0.2)
   package.json         # "type":"module"  +  deps: @modelcontextprotocol/sdk, tsx  (MANDATORY type:module)
   package-lock.json    # committed (deterministic npm ci); node_modules is gitignored
@@ -446,6 +447,13 @@ worked example and evidence. Every QR/code connector MUST:
 - **Debug by reading the wire.** A `400` on the registration step is a malformed request, NOT a
   rate-limit — capture the wire (e.g. pino `trace` → file) and read the server's response.
 
+## Forwarded messages, file names, voice notes, group marks (contract 0.3, required)
+Only what the service itself says counts; never guess from the text. The checklist is in `references/contract-changes.md`, section 0.3.
+- **`forward_mark: marked | none`** in `CAPABILITY.md` (certification fails if it is missing: forgetting and "the service has none" are different). A `marked` connector sets `forwarded: true` on a drained message only when the service marks it a forward. A forwarded message's text is never the owner's words: the framework keeps it out of what he typed and checks it like a file he sends. A connector that declares `none` never sets it, and its messages count as typed by the sender.
+- **No file name in `content`.** Carry a file's name only in the media handle's `caption`.
+- **`ptt` only for a recording the service itself calls a voice recording.**
+- **Group messages carry a group mark** (`groupId`). "No `groupId`" is read as a direct chat.
+- Optional: `transport/health` for a closed or closing socket carries `reason` (`transient` or `network`).
 ## Media (handles only — bytes move out-of-band)
 Binary is **by-reference**: only a small JSON `MediaHandle` (`{id, mimeType, size, kind, caption?,
 duration?, ptt?}`) ever crosses `transport/send` or `transport/drain`. **NEVER** put base64 / bytes / a
@@ -515,7 +523,9 @@ Without this, an automatic re-cert while your connector is live can steal provid
 (409/poll contention), causing the cert run to drain real user messages and the live connector
 to miss them.
 
-## Done = certified
+## Done = certified (and the certificate stamps the version)
+A pass writes the framework's stamp: the contract version you declared, for this folder, with the time. The stamp, not the folder's own word, is what the framework compares with its contract at the next start.
+
 `scripts/setup.sh` then the conformance CLI must PASS:
 `npx my-agent-transport-kit certify <connector-folder>`.
 
