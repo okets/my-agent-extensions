@@ -67,7 +67,7 @@ import { InboundCatchup } from './offline-catchup.js'
 import { CursorQueue } from './cursor-queue.js'
 // Pure, dependency-free close-code policy (B1). The reconnect verdict lives here so it is unit-tested
 // without the folder-local node_modules; this file performs the side-effects of its decision.
-import { decideClose, closeHealthReason } from './close-policy.js'
+import { decideClose, closeHealthReason, closeCodeLabel } from './close-policy.js'
 // Pure, dependency-free zombie-watchdog policy (B2). The tuning constants + the stale-decision live
 // there (unit-tested without the folder-local node_modules); this file wires the frame listener +
 // interval and performs the side-effect (force a close → the B1 reconnect path).
@@ -1054,7 +1054,7 @@ async function startSocket(): Promise<void> {
             ? `reconnect (cause=${decision.cause}, in ${decision.delayMs}ms${decision.cause === 'environmental' ? `, attempt=${reconnectAttempts + 1}` : ''})`
             : decision.action
         console.warn(
-          `[whatsapp] connection close — statusCode=${statusCode ?? 'undefined'} registered=${registered} wasEverLinked=${wasEverLinked} → ${verdict}`,
+          `[whatsapp] connection close — statusCode=${closeCodeLabel(statusCode)} registered=${registered} wasEverLinked=${wasEverLinked} → ${verdict} (health reason=${closeHealthReason(decision)})`,
         )
 
         // B3 / 2a.4 (4): record the close classification so `transport/health` can surface it as

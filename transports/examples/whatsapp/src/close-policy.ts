@@ -35,6 +35,26 @@ export const DR_RESTART_REQUIRED = 515
 export const DR_CONNECTION_LOST = 408
 export const DR_CONNECTION_CLOSED = 428
 
+/** Human-readable name for a Baileys DisconnectReason code, so every close line in the journal says
+ *  WHICH close it was (W58: the cause of the closes themselves must be findable). Unknown codes keep
+ *  their number; no code → 'undefined'. */
+const DR_NAMES: Record<number, string> = {
+  [DR_LOGGED_OUT]: 'loggedOut',
+  [DR_BAD_SESSION]: 'badSession',
+  [DR_RESTART_REQUIRED]: 'restartRequired',
+  [DR_CONNECTION_LOST]: 'connectionLost',
+  [DR_CONNECTION_CLOSED]: 'connectionClosed',
+  440: 'connectionReplaced',
+  411: 'multideviceMismatch',
+  403: 'forbidden',
+  503: 'unavailableService',
+}
+export function closeCodeLabel(statusCode: number | undefined): string {
+  if (statusCode === undefined) return 'undefined'
+  const name = DR_NAMES[statusCode]
+  return name ? `${statusCode} (${name})` : String(statusCode)
+}
+
 // ── Backoff tuning ──────────────────────────────────────────────────────────────────────────
 export const RECONNECT_BASE_MS = 1_000 // first environmental reconnect delay
 export const RECONNECT_CAP_MS = 30_000 // capped exponential ceiling (~30-60s band)

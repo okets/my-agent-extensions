@@ -11,6 +11,7 @@
 import {
   decideClose,
   closeHealthReason,
+  closeCodeLabel,
   backoffDelayMs,
   RECONNECT_BASE_MS,
   RECONNECT_CAP_MS,
@@ -142,6 +143,15 @@ eq('terminal 401 (auth signal present) → health reason logged_out',
 eq('515 restart → health reason transient',
   closeHealthReason(decideClose({ statusCode: DR_RESTART_REQUIRED, registered: true, wasEverLinked: true, attempt: 0 })),
   'transient')
+
+// W58: every close is logged with its Baileys DisconnectReason code AND a readable name.
+eq('closeCodeLabel 401 → loggedOut', closeCodeLabel(401), '401 (loggedOut)')
+eq('closeCodeLabel 408 → connectionLost', closeCodeLabel(408), '408 (connectionLost)')
+eq('closeCodeLabel 428 → connectionClosed', closeCodeLabel(428), '428 (connectionClosed)')
+eq('closeCodeLabel 440 → connectionReplaced', closeCodeLabel(440), '440 (connectionReplaced)')
+eq('closeCodeLabel 515 → restartRequired', closeCodeLabel(515), '515 (restartRequired)')
+eq('closeCodeLabel unknown code keeps the number', closeCodeLabel(999), '999')
+eq('closeCodeLabel undefined → undefined', closeCodeLabel(undefined), 'undefined')
 
 if (failures > 0) {
   console.error(`\n${failures} assertion(s) FAILED`)

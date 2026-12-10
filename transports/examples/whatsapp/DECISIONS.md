@@ -241,3 +241,23 @@ live version is being announced, this explanation does not hold.
 
 Not changed: `Browsers.ubuntu('Chrome')`, reconnect count and backoff (`close-policy.ts`), keepalive /
 watchdog, registration gating, link previews, auth/session files, dependencies (none added or upgraded).
+
+## W58 — `transport/health` always names a reason; reconnects in flight are marked (v1.0.1)
+
+**Problem.** A deployment's journal showed `upstream health DECISION: dead reason=unspecified` before
+8 recycles in 3 days. The framework defers a down report only when it is marked `transient`; a down
+report with no reason is recycled. `computeUpstreamHealth` left `reason` unset when the socket was
+tearing down (ws CLOSING/CLOSED) or null with no close recorded and nothing in flight, and it marked a
+reconnect `transient` only while `sock` was null — not once the new socket object existed but was not
+open yet.
+
+**Change** (`health.ts`, `close-policy.ts`, `server.ts`; values are the contract's `reason` set in
+`CONTRACT.md` "Upstream liveness" step 4: `transient` | `network` | `logged_out`):
+- Every down report carries a reason. Precedence: `logged_out` (terminal, never masked) > `transient`
+  while a (re)connect is in flight (sock null or new socket not open) > the last recorded close cause >
+  `network` (environmental, recoverable) when nothing was recorded.
+- Every close logs the Baileys DisconnectReason code with its name (`statusCode=408 (connectionLost)`)
+  plus the health reason it maps to, so the cause of the closes can be found in the journal.
+- A logged-out close keeps `reason: logged_out` and is never reported as `transient`.
+
+Not changed: close decisions, backoff, watchdog, pairing.
