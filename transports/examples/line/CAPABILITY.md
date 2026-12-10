@@ -5,6 +5,10 @@ interface: transport
 backend: line-messaging-api
 template_version: 1
 provenance: agent
+# Chat contract 0.3 (quoted text: an unquoted 0.3 is a number). forward_mark: none.
+contract_type: chat
+contract_version: "0.3"
+forward_mark: none
 roles:
   - dedicated
 session_held: false
@@ -133,9 +137,10 @@ console "Verify" button) returns **200** cleanly.
   framework's media endpoint (`PUT /api/media`, `MEDIA_ENDPOINT`/`MEDIA_TOKEN`), enqueued as a
   `WireInbound` with a `media: [MediaHandle]` array — the **exact same by-handle mechanism** as the
   Telegram, WhatsApp, and Discord sibling connectors. Bytes never cross the MCP wire.
-- **Inbound audio / voice (WIRED, increment 2 → STT):** fetched and staged as above; handle carries
-  `kind:'audio'`, `ptt:true` — the framework's inbound-media router routes it to the `audio-to-text`
-  capability (same sibling voice-note path). The brain receives the transcript as text.
+- **Inbound audio (WIRED, increment 2):** fetched and staged as above; handle carries `kind:'audio'`
+  and **no `ptt`** (contract 0.3: LINE's audio message object has only `id`, `duration` and
+  `contentProvider`; nothing says it is a voice recording, so it is not marked as one and the
+  framework does not run its voice-note path on it).
 - **Inbound location (WIRED, increment 2):** rendered to a concise text string
   `[location: title — address (lat, lon)]` — no binary, pure text.
 - **Stickers (INBOUND — increment 4):** LINE sticker events carry `packageId`, `stickerId`, and

@@ -1,6 +1,6 @@
 {
   "name": "line",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Self-contained LINE Messaging API transport connector — webhook-PUSH inbound (raw-body HMAC signature verify), push-message outbound.",
