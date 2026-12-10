@@ -5,6 +5,10 @@ interface: transport
 backend: telegram-bot-api
 template_version: 1
 provenance: framework
+# Chat contract 0.3 (quoted text: an unquoted 0.3 is a number). forward_mark: marked.
+contract_type: chat
+contract_version: "0.3"
+forward_mark: marked
 roles:
   - dedicated
 session_held: false
