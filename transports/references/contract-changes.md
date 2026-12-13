@@ -11,6 +11,8 @@ The table row of the type names this file and `CONTRACT.md`; a later type (calen
 
 ## 0.3 (the current version)
 
+Clarification, no version change and nothing to do: a `transport/send` that did not reach the provider answers `isError: true`, or text starting `not-delivered:` for a target the provider refuses for good; the framework counts both as not sent (see `CONTRACT.md`, `transport/send`).
+
 Confirm every field name below by reading the installed provider library's typings in the connector's own `node_modules` before coding, and record what you found in the connector's `DECISIONS.md`. The expected fields are not verified.
 
 Checklist, all five required:
@@ -20,6 +22,10 @@ Checklist, all five required:
 3. [ ] No file name in `content`. A file that cannot be stored must not have the sender's file name written into the message text (a name chosen by someone else would read as his sentence). The name may travel only in the media handle's `caption`; with no handle, drop the name and say only that a file arrived that could not be stored.
 4. [ ] Mark `ptt` (voice note) only for a recording the service itself calls a voice recording. Discord has its own voice flag; whether LINE's `audio` type is always a voice message is not known: read LINE's documentation, record the answer in `DECISIONS.md`, and mark only what the service marks.
 5. [ ] Group messages carry a group mark. A message from a group sets `groupId`. The framework reads "no `groupId`" as "direct chat" for the owner-key path, and WhatsApp and Telegram set none for a group message today, so set it.
+
+Optional, no version change: formatting features in `style`. Set any of `tables`, `bold`, `italic`, `strikethrough`, `inlineCode`, `codeBlocks`, `blockquote`, `anchorLinks` (or `links`), `lists`, `headings` to `true` or `false` (a real YAML boolean, never text) to say which formatting your app shows; it wins over the default of your dialect, and leaving a key out keeps that default. A key changes your certificate's inputs: run the conformance CLI again. Certification proves `tables`, `bold`, `anchorLinks` and `blockquote`; the other keys stay declared-unproven.
+
+Optional, no version change: `addresses` in `CAPABILITY.md`: `addresses: { phone_domains: [...], own_id_domains: [...] }`. An id `<digits>@<a phone domain>` is that phone number (it is compared with the owner's contacts as one number); an id `@<an own-id domain>` is your app's own id (a group, a linked-device id), never a phone. Plain domains, no `@`. An app with no phone ids declares both lists empty. Left out, the first app's forms are used for your connector and one warning names it.
 
 Optional, never certified: a `transport/health` answer for a closed or closing socket should carry `reason`: `transient` while the service reconnects in process, `network` otherwise.
 
