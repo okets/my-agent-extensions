@@ -1,4 +1,4 @@
-# Transport Connector Contract (backend-agnostic)
+# Transport Connector Contract (backend-agnostic), version 0.3
 
 A transport connector is a SELF-CONTAINED folder the framework discovers, installs, supervises,
 and certifies. It speaks ONLY the MCP control plane — never bytes, never unprompted push.
@@ -8,7 +8,7 @@ and certifies. It speaks ONLY the MCP control plane — never bytes, never unpro
 <connector>/
   CAPABILITY.md        # frontmatter: interface: transport, backend, roles (CEILING only),
                        #   session_held, requires.env, style{}, onboarding[], template_version, provenance,
-                       #   inbound_proof (required when ingress: webhook — contract 0.2)
+                       #   contract_type: chat, contract_version: "0.3" (quoted text), forward_mark, inbound_proof (webhook only)
   package.json         # "type":"module"  +  deps: @modelcontextprotocol/sdk, tsx  (MANDATORY type:module)
   package-lock.json    # committed (deterministic npm ci); node_modules is gitignored
   scripts/setup.sh     # npm ci || npm install  (folder-local node_modules — the browser-chrome pattern)
@@ -17,32 +17,37 @@ and certifies. It speaks ONLY the MCP control plane — never bytes, never unpro
 ```
 NODE_PATH is a dead end for ESM. No node_modules may sit in any ancestor of the folder.
 
-## Canonical-source rule (the seed is authoritative; the live folder is DERIVED)
-A connector ships as a **SEED** at `skills/transport-templates/<id>/` (e.g. the WhatsApp seed) — that
-seed is **CANONICAL**. Its live runtime copy at `.my_agent/capabilities/<id>/` is a **DERIVED artifact**,
-**provisioned from the seed at onboard time**, not an independently-maintained folder.
+## Whose connector it is, and what the library is (the owner's rule)
+**The connector is yours to maintain.** The framework ships this contract and its list of changes
+(`references/contract-changes.md`); each connector you build declares the contract version it was built
+for (`contract_type` and `contract_version`, below); a contract change after a framework update stops an
+older connector at its next start and starts your repair of it. Certification (the conformance CLI)
+is the proof: a pass writes the framework's stamp of that version.
 
-- **Edits go to the SEED, then re-provision (re-onboard) — never hand-edit the live folder.** Hand-editing
-  the live folder makes it drift from the canonical exemplar (a real failure this rule closes: the live
-  WhatsApp folder had silently lost the seed's real-socket preflight). The live folder is gitignored and
-  carries no history — it is not a source of truth.
-- **Provision-from-seed bridge.** The generic onboarding path (`create_transport`, dashboard
-  `transport-setup-server.ts` → `provisionFromSeed()` in `mcp/provision-from-seed.ts`) copies
-  `skills/transport-templates/<id>/` over the live folder on a **fresh** onboard, BEFORE bringing the
-  transport up. It runs only when the transport is **not already live** (the idempotent guard protects a
-  running session); a connector with **no seed** (agent-authored drop-in) is a clean **no-op**.
-- **PRESERVED — never overwritten:** the live `auth/` dir (the paired session/secret — copying it would force
-  a **re-pair**) and `node_modules` (the folder-local installed deps). Everything else (`src/`, `package.json`,
-  `CAPABILITY.md`, `scripts/`, `references/`, `.mcp.json`, …) is provisioned from the seed.
-- **Provenance.** Each seed SHOULD carry a `DECISIONS.md` build-integrity record (who authored it, the
-  build-not-copy discipline, its pairing-truth design, key build history) so it can serve as the trusted
-  rebuild reference — see `../examples/whatsapp/DECISIONS.md`.
+- **The extensions library is an optional shortcut, never a dependency.** When it is reachable and its
+  contract version equals the framework's, adapt its example for the same backend; otherwise build from this
+  contract. A library that is stale or missing only means you build in full.
+- **Edits go to your live connector folder** (`capabilities/<id>/`), then re-run the conformance CLI.
+  The live folder is the connector; it has no other source of truth.
+- **The library's example is copied only by the copy rule:** into a place where no connector folder exists,
+  or over a folder that is byte-for-byte what was copied earlier. Never over a connector you changed or
+  built. The paired session (`auth/`) and the folder-local `node_modules` are never overwritten, because
+  copying them would force a re-pair.
+- **Provenance.** Keep a `DECISIONS.md` in the folder: who built it, what was verified against the provider's
+  real typings, key changes. It is what the next repair reads first.
 
 ## The core wire strings (inline them — do NOT import a framework module)
 - `transport/send`   — `{ to, content, media? }` → transmit one outbound. Return `{content:[{type:'text',text:'sent'}]}`,
                        OR — if the provider gives you the sent message's id — return the text block as JSON
-                       `{"messageId":"<provider id>"}` (OPTIONAL but enables reactions targeting your
+                       `{"messageId":"<provider id>"}` (M10-S9; OPTIONAL but enables reactions targeting your
                        messages; absent/plain-text return = fine, nothing breaks).
+                       **A send that did not reach the provider is an error, never `sent`** (a clarification of what
+                       the framework already did when the call threw; nothing new is required of a connector, and the
+                       contract version does not change): answer `isError: true` with the provider's words, or, when
+                       the provider refuses this target for good (no such chat, blocked), a first text block that
+                       starts exactly `not-delivered:` followed by the reason. The framework counts both as NOT sent:
+                       the first is retried like any failure, the second is permanent (not retried, shown to the owner
+                       in one System-notes line). Do not return `sent` for a message you did not hand to the provider.
 - `transport/drain`  — `{ sinceCursor }` → `{ messages: [{ cursor, from, content, timestamp, media?, kind?,
                        providerMessageId?, targetMessageId?, emoji? }] }`,
                        cursor strictly increasing, monotonic, connector-owned. `from` = the UNTRUSTED raw
@@ -69,7 +74,7 @@ Telegram's `"can't parse entities: …"`). A swallowed or summarised reason make
 undiagnosable — log the full provider error string at WARN level and, where possible, surface
 it in the fallback send result so the framework can observe it.
 
-## Inbound event kinds (report user interactions, not just messages)
+## Inbound event kinds (M10-S9 — report user interactions, not just messages)
 A drained message may carry `kind: 'message' | 'reaction' | 'edit'` (absent = 'message'):
 - `'reaction'` — the user reacted to one of YOUR messages: set `emoji` + `targetMessageId` (the reacted-to
                  provider message id); `content` may be empty (the framework synthesizes the in-band note).
@@ -121,7 +126,7 @@ The connector's **stdout (fd 1) IS the MCP JSON-RPC channel**. Any stray byte co
   supervisor forwards stderr to the journal, id-prefixed).
 - **Loggers default to stdout** — e.g. pino 9.x needs `pino(opts, pino.destination(2))`. Check every
   library you pull in (discord.js and many WS/gateway libs have stdout debug output; disable or
-  redirect it). This corrupted a live wire once, in practice.
+  redirect it). This corrupted a live wire once (M10-S9.7 BLOCKER#1).
 
 ## Media env (`MEDIA_ENDPOINT` / `MEDIA_TOKEN`) — declare them or lose media
 The connector child receives ONLY the env keys listed in `requires.env` (scoped env — never the host's
@@ -133,7 +138,7 @@ onboarding gate = what the user must supply.)
 
 ## `ingress: webhook` (provider-knocks transports) — the door is PROVIDED, never provisioned
 Some providers (LINE, Messenger, Viber, Slack-default…) have no poll/socket mode: they deliver by
-knocking on a public HTTPS URL. The framework owns that door;
+knocking on a public HTTPS URL. The framework owns that door (`docs/design/webhook-ingress.md`);
 your connector NEVER touches host networking — no port binding beyond your own MCP stdio, no
 tailscale/proxy/DNS/firewall changes, ever (**HARD RULE**, born from a real double remote-access
 lockout). Instead, declare the coupled triple:
@@ -229,6 +234,31 @@ Rules:
   stays proven by the live test knock. A webhook connector certified before contract 0.2 keeps
   running, but shows red "can't prove messages reach it yet — it needs updating" until it declares one.
 
+### `transport/set_webhook_url` — point your provider at this address (optional)
+
+The framework's public door can move: the owner (or a job he ordered) builds a second door and makes it the door in
+use. Your connector reads `WEBHOOK_PUBLIC_BASE` once, at start; the provider holds its own copy of your address. When
+the door in use moves, the framework restarts every `ingress: webhook` connector by its own recycle (the same code, so
+it reads the new address), then, if you offer this tool, asks you to point the provider at your new address, then asks
+for one test knock through the new door (`transport/test_knock`). If any step fails, the framework moves back to the
+old door by the same steps (and calls this tool again with the old address).
+
+| Tool | Input | Output |
+|---|---|---|
+| `transport/set_webhook_url` | `{ "url": string }`: your full public address, `${WEBHOOK_PUBLIC_BASE}/<connector-name>` (the one you compose yourself) | `{ "set": boolean, "detail"?: string }`: `set: true` only when the provider now really holds exactly that address; `detail` is the provider's verdict in plain words |
+
+Rules:
+
+- **Optional.** Without it, every door move needs the owner's hands at the provider's console: the framework says so
+  before anything moves and moves nothing. Offer it whenever the provider has an API to set the webhook address (LINE does).
+- **Set exactly the address given**, nothing else at the provider. Answer fast (the framework allows ~15 s).
+- **Never fake it.** `set: true` without the provider holding the address is caught by the test knock that follows
+  (it never arrives through the new door) and the framework moves back.
+- **Offer `transport/test_knock` too.** Without it the framework cannot see the provider reach the new door, and the
+  move is again a step for the owner's hands.
+- **Certificate run**: answer at once, without network: `{ "set": false, "detail": "certificate run" }`. The
+  certificate does not call or require this tool; a connector that offers it certifies exactly as one without it.
+
 ## `upstream: push` (gateway/websocket) — the coupled triple
 A push-upstream connector (Discord gateway class) MUST declare all three together:
 1. `upstream: push` in frontmatter, **with `transport/health`** (structural cert FAIL without it) —
@@ -266,7 +296,7 @@ secrets to the secret store. The connector reads its secret from `requires.env`;
 
 ## session_held & self-heal
 `session_held: true` (fail-safe default if a live login is held) means a code re-derive must re-pair, not
-clobber — the session-quiesce fence governs. Transient network/rate-limit drops are handled
+clobber — the session-quiesce fence (S5/S8) governs. Transient network/rate-limit drops are handled
 connector-side FIRST (the bounded upstream watchdog + reconnect mandated in **Upstream liveness** below),
 with the supervisor's recycle as the framework safety net underneath — never a one-off manual code fix.
 
@@ -308,7 +338,7 @@ Every connector with `upstream: socket | poll | push` MUST:
      recoverable cause.
    - **Terminal / human-actionable** failures (auth revoked, logged out, pairing expired AFTER a
      successful link): do NOT spin a reconnect loop. **PAGE the human** — emit
-     `notifications/transport/needs_attention { reason }` (see the terminal-auth-failures section) and idle.
+     `notifications/transport/needs_attention { reason }` (see the D-A8 section) and idle.
    A capped-backoff retry-forever loop is correct ONLY for an environmental cause; a terminal cause
    pages, never retries.
 
@@ -363,7 +393,7 @@ a dead/half-open upstream still reports `{ upstreamConnected: false }`, so the F
 reversible way to prove the framework safety net independently of the connector's own self-heal: flip the
 env, force a zombie, and watch the framework recycle. Unset the env to restore connector-side self-heal.
 
-### Quiesce / session export
+### Quiesce / session export (Pass C)
 A `session_held: true` connector that CAN export its session MUST implement the `transport/quiesce` tool.
 Inline the literal method string `transport/quiesce` — connectors do NOT import framework modules.
 
@@ -383,7 +413,7 @@ The framework calls quiesce BEFORE any code re-derive, and only when the on-disk
 A successful export lets the re-derived connector reconnect the SAME login — no re-import step is needed;
 the connector reads the auth dir on startup as normal.
 
-### Terminal auth failures — needs_attention
+### Terminal auth failures — needs_attention (D-A8)
 When a connector detects a terminal, human-actionable failure (auth revoked, session logged out, pairing
 expired), it MUST emit:
 
@@ -398,7 +428,7 @@ Inline the literal method string `notifications/transport/needs_attention` — c
 framework modules. The `{reason}` field is the only recognized key; use `"logged_out"` for revoked
 sessions and `"pairing_expired"` for QR/link-code timeouts. Unknown reasons are accepted (forward-compat).
 
-### Interactive-onboarding artifacts MUST regenerate ON DEMAND
+### Interactive-onboarding artifacts MUST regenerate ON DEMAND (M10.5)
 A link credential (QR / pairing code) is short-lived BY DESIGN (e.g. WhatsApp QR rotates ~20-60s). The
 user may be slow, distracted, or asleep — so a stale credential must **never be a dead end**. The model
 is **on-demand, not keep-alive**: don't churn the provider in the background re-minting credentials
@@ -417,19 +447,6 @@ nobody is looking at; mint a fresh one **when the user asks**, regenerating if t
   (e.g. Baileys' 515 `restartRequired`) MUST reconnect immediately to finish the link; that is finishing
   pairing, not background cycling.
 
-### Onboarding artifact shapes (`transport/onboarding_poll` → `{artifacts:[...]}`)
-Each artifact is `{kind: 'code' | 'status' | 'image' | 'prompt', ...}`; the poll is the truth, the
-notification is only a wakeup. A `prompt` artifact declares a pairing method the user can pick:
-`{kind:'prompt', text, secretKey?, label?, inputType?}`.
-
-- `label` — **OPTIONAL.** A short display name for the method (e.g. "Phone Number", "QR Code").
-- `inputType` — **OPTIONAL**, `'text'` or `'action'`. `'text'` (the default when absent) means the method
-  needs the user to type a value first (e.g. a phone number); `'action'` means selecting the method starts
-  pairing immediately, with no further input (e.g. a QR button).
-
-Both are additive and optional: a connector that omits them is fully valid, and a frontend that ignores
-them still works (they only improve how the picker renders). Unknown values are dropped by the framework.
-
 ## Pairing correctness (QR / code transports)
 Hard-won rules — see [`references/pairing-pitfalls.md`](references/pairing-pitfalls.md) for the full
 worked example and evidence. Every QR/code connector MUST:
@@ -445,6 +462,14 @@ worked example and evidence. Every QR/code connector MUST:
   `restartRequired`), reconnect immediately to finish, or the device de-registers minutes later.
 - **Debug by reading the wire.** A `400` on the registration step is a malformed request, NOT a
   rate-limit — capture the wire (e.g. pino `trace` → file) and read the server's response.
+
+## Forwarded messages, file names, voice notes, group marks (contract 0.3, required)
+Only what the service itself says counts; never guess from the text. The checklist is in `references/contract-changes.md`, section 0.3.
+- **`forward_mark: marked | none`** in `CAPABILITY.md` (certification fails if it is missing: forgetting and "the service has none" are different). A `marked` connector sets `forwarded: true` on a drained message only when the service marks it a forward. A forwarded message's text is never the owner's words: the framework keeps it out of what he typed and checks it like a file he sends. A connector that declares `none` never sets it, and its messages count as typed by the sender.
+- **No file name in `content`.** Carry a file's name only in the media handle's `caption`.
+- **`ptt` only for a recording the service itself calls a voice recording.**
+- **Group messages carry a group mark** (`groupId`). "No `groupId`" is read as a direct chat.
+- Optional: `transport/health` for a closed or closing socket carries `reason` (`transient` or `network`).
 
 ## Media (handles only — bytes move out-of-band)
 Binary is **by-reference**: only a small JSON `MediaHandle` (`{id, mimeType, size, kind, caption?,
@@ -470,6 +495,29 @@ Declare the kinds you support via `style.images` etc. Until a kind is conformanc
 plans; match the brevity of a chat app". Connector manifests override this per-channel by setting a
 non-empty `style.register` string.
 
+`style` formatting features — optional; the dialect says how the wire text is written (escaping,
+markers), these keys say which formatting your app SHOWS. The ten keys are `tables`, `bold`, `italic`,
+`strikethrough`, `inlineCode`, `codeBlocks`, `blockquote`, `anchorLinks` (`links` is accepted as
+another name for it), `lists` and `headings`. Each takes a real YAML boolean (`true` or `false`, never
+the text `"true"`: that fails certification and, at run time, keeps the default and logs one warning).
+Left out = the default of your dialect. A feature key is a claim that your app **shows** it and your
+connector carries it unchanged: declare `true` only for what you have seen displayed, and `false` to
+turn off a default your app does not show. Example, a WhatsApp connector that has seen quotes drawn:
+`style: { dialect: whatsapp, blockquote: true }`. Changing a key changes your certificate's inputs:
+run the conformance CLI again. Certification proves `tables`, `bold`, `anchorLinks` and `blockquote`
+against the framework's mock; a key with no probe stays declared-unproven, never a failure. Word-for-word
+framework lines (approvals) never use these keys.
+
+`addresses` — optional; no version change (like the 0.2 precedent). Which chat ids of your app are phone
+numbers, and which are your app's own ids. `addresses: { phone_domains: [...], own_id_domains: [...] }`:
+an id `<digits>@<one of phone_domains>` is that phone number (a `:device` suffix allowed), compared in full
+international form with the numbers in the owner's contacts and the send gate; an id `@<one of own_id_domains>`
+is your app's own id (a group, a linked-device id, a channel), never a phone number. Domains are plain text, no
+`@`, matched as written and without regard to case. An app that carries no phone ids declares both lists empty
+(`addresses: { phone_domains: [], own_id_domains: [] }`). A malformed declaration fails validation. Left out, the
+framework uses the forms of the first app (WhatsApp's) for your connector and logs one warning naming it; those
+built-in forms go once every connector declares its own, so declare them.
+
 **Declare ONLY what the connector actually carries.** A `style` flag is a claim about THIS
 connector's implemented behavior, not about what the provider could do: `style.images: true`
 with a drain that skips non-text updates (or a send that ignores `media`) is a LIE the
@@ -485,7 +533,7 @@ carries media you don't handle, you must still: (1) deliver any caption/accompan
 VERBATIM — a caption is the user's words, dropping it loses a text message; and (2) emit a
 bracketed placeholder for the media itself (e.g. `[photo — not viewable on this channel yet]`)
 so the brain knows something arrived and can answer honestly. Skipping the whole update makes
-the user's message vanish without a trace — the worst possible failure mode (a real live
+the user's message vanish without a trace — the worst possible failure mode (M10-S8 live
 finding: a captioned photo disappeared entirely; the user saw silence).
 
 ## Certification is persisted — and invalidated by edits
@@ -515,13 +563,15 @@ Without this, an automatic re-cert while your connector is live can steal provid
 (409/poll contention), causing the cert run to drain real user messages and the live connector
 to miss them.
 
-## Done = certified
+## Done = certified (and the certificate stamps the version)
+A pass writes the framework's stamp: the contract version you declared, for this folder, with the time. The stamp, not the folder's own word, is what the framework compares with its contract at the next start.
+
 `scripts/setup.sh` then the conformance CLI must PASS:
-`npx my-agent-transport-kit certify <connector-folder>`.
+`npx tsx packages/core/src/transports/conformance/cli.ts <connector-folder>`.
 
 Connector and capability authoring ships when the conformance CLI passes — no extra review gate.
 
-## Deep-framework review gate
+## Deep-framework review gate (D8)
 
 A **deep-framework change** — anything touching routing/delivery, concurrency, recovery/CFR, the
 wire/cert substrate, or the self-heal bridge — does **not** reach "done"/merge-to-live until an
@@ -541,7 +591,7 @@ provision-from-seed bridge.
 Examples that do NOT require the gate: genericizing a UI string, renaming a console header (this file),
 adding a connector template, adjusting a log message.
 
-## Generalized-path testing discipline
+## Generalized-path testing discipline (D8)
 
 A test or review for a **generalization** must exercise the **generalized path** — it must not rely
 solely on the one live instance as the only exercised case:

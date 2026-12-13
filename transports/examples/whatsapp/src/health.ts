@@ -124,20 +124,23 @@ export function computeUpstreamHealth(input: HealthInput): HealthReport {
     // Surface the last real activity timestamp when we have one (helps the framework's own
     // stale-vs-fresh classification and the journal trace); omit a meaningless 0.
     if (lastActivityAt > 0) report.lastUpstreamActivityMs = lastActivityAt
-    // Reason precedence:
-    //   1. a terminal logged_out ALWAYS wins (a revoked credential must page, never be masked).
-    //   2. 2a.4 (3): sock===null while a (re)connect is in flight → 'transient' (defer the heavy
-    //      recycle; the connector is already (re)connecting in-process / a fresh post-recycle child
-    //      is establishing the socket) — overrides a stale 'network' so a null window can't re-recycle.
-    //   3. otherwise the last recorded disconnect cause; a present-but-stale socket with no recorded
-    //      close is a silent half-open = environmental ('network').
-    const reason: HealthReason | undefined =
+    // Reason precedence (W58: a down report ALWAYS carries a contract reason — never unspecified,
+    // because the framework recycles an unmarked down report even while a reconnect is in flight):
+    //   1. a terminal logged_out ALWAYS wins (a revoked credential must page, never be masked, and
+    //      is never 'transient').
+    //   2. a (re)connect is in flight (`connecting`) → 'transient', whether sock is null (backoff gap)
+    //      or the NEW socket object exists but is not open yet. Overrides an older 'network' so the
+    //      framework DEFERS its heavy recycle instead of recycling a connector that is healing itself.
+    //   3. otherwise the last recorded disconnect cause; with none recorded (a socket tearing down
+    //      before its close event, a stale half-open, a null socket with nothing in flight) the drop
+    //      is environmental → 'network' (recoverable per CONTRACT.md "Upstream liveness" step 4).
+    const reason: HealthReason =
       input.lastDisconnectReason === 'logged_out'
         ? 'logged_out'
-        : !sockPresent && input.connecting
+        : input.connecting
           ? 'transient'
-          : input.lastDisconnectReason ?? (sockPresent && stale ? 'network' : undefined)
-    if (reason) report.reason = reason
+          : input.lastDisconnectReason ?? 'network'
+    report.reason = reason
     return report
   }
 

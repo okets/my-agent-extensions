@@ -47,6 +47,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 // B4: the pure poll-staleness verdict for transport/health (dependency-free; unit-tested as a tsx
 // script — see poll-health.test.ts). The long-poll timeout is sourced from here too (single source).
+import { isForwardedMessage, groupIdOf, type TelegramForwardOrigin } from './inbound-marks.js'
 import { computePollHealth, isCursorRegression, LONG_POLL_TIMEOUT_S, shouldLatchConformanceSeen, pollWatchdogVerdict, watchdogEnabled } from './poll-health.js'
 
 // ── Wire strings (inlined — never import a framework module) ──────────────────────────────
@@ -97,6 +98,10 @@ interface WireInbound {
   targetMessageId?: string
   /** For reaction events: the emoji the user reacted with. */
   emoji?: string
+  /** Contract 0.3: true ONLY when Telegram marks the message a forward (`forward_origin`) of someone else's words. */
+  forwarded?: boolean
+  /** Contract 0.3: the group chat id; absent means a direct (private) chat. */
+  groupId?: string
 }
 
 const token = process.env.TELEGRAM_BOT_TOKEN
@@ -289,6 +294,8 @@ interface TelegramUpdate {
     from?: { id: number; first_name?: string; username?: string }
     chat: { id: number; type: string }
     date: number // seconds epoch
+    /** Bot API 7.0+: present only on a forwarded message (type user | hidden_user | chat | channel). */
+    forward_origin?: TelegramForwardOrigin
     text?: string
     caption?: string
     photo?: TelegramPhotoSize[]
@@ -336,6 +343,9 @@ async function buildInboundEntry(updateId: number, msg: IngestMessage): Promise<
     from: String(msg.from!.id),
     timestamp: msg.date * 1000, // Telegram is seconds; the wire is ms
     providerMessageId: String(msg.message_id), // M10-S9 B3: enables react_to_message
+    // Contract 0.3: the service's own forward mark (never guessed from the text) and the group mark.
+    ...(isForwardedMessage(msg) ? { forwarded: true } : {}),
+    ...(groupIdOf(msg.chat) ? { groupId: groupIdOf(msg.chat) } : {}),
   }
   const caption = msg.caption ?? ''
 
@@ -487,6 +497,7 @@ async function ingest(updates: TelegramUpdate[]): Promise<number> {
             emoji: emojiStr,
             targetMessageId: String(rxn.message_id),
             providerMessageId: String(u.update_id),
+            ...(groupIdOf(rxn.chat) ? { groupId: groupIdOf(rxn.chat) } : {}),
           })
           added++
         }
@@ -508,6 +519,7 @@ async function ingest(updates: TelegramUpdate[]): Promise<number> {
           kind: 'edit',
           targetMessageId: String(edit.message_id),
           providerMessageId: String(u.update_id),
+          ...(groupIdOf(edit.chat) ? { groupId: groupIdOf(edit.chat) } : {}),
         })
         added++
       }
@@ -533,6 +545,8 @@ async function ingest(updates: TelegramUpdate[]): Promise<number> {
         from: String(msg.from.id),
         content: degradeContent('media', msg.caption ?? ''),
         timestamp: msg.date * 1000,
+        ...(isForwardedMessage(msg) ? { forwarded: true } : {}),
+        ...(groupIdOf(msg.chat) ? { groupId: groupIdOf(msg.chat) } : {}),
       })
       added++
     }

@@ -33,12 +33,13 @@ function eq(name: string, actual: unknown, expected: unknown): void {
 
 const NOW = 1_000_000_000
 const FRESH = NOW - 1_000 // a frame 1s ago = live + recent
+const STALE = NOW - WATCHDOG_WINDOW_MS - 5_000 // silent past the watchdog window
 
 // ── DOWN: no socket (the post-close / never-connected state) ──────────────────────────────────────
 eq(
   'sock=null → upstreamConnected:false (NEVER true without a live socket)',
   computeUpstreamHealth({ certRun: false, sockPresent: false, wsReadyState: undefined, lastActivityAt: 0, now: NOW }),
-  { upstreamConnected: false },
+  { upstreamConnected: false, reason: 'network' },
 )
 eq(
   'sock=null but a prior activity ts + recorded disconnect cause → false + that ts + reason',
@@ -55,12 +56,12 @@ eq(
 eq(
   'ws CLOSING (even with a fresh frame) → false',
   computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_CLOSING, lastActivityAt: FRESH, now: NOW }),
-  { upstreamConnected: false, lastUpstreamActivityMs: FRESH },
+  { upstreamConnected: false, lastUpstreamActivityMs: FRESH, reason: 'network' },
 )
 eq(
   'ws CLOSED → false',
   computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_CLOSED, lastActivityAt: FRESH, now: NOW }),
-  { upstreamConnected: false, lastUpstreamActivityMs: FRESH },
+  { upstreamConnected: false, lastUpstreamActivityMs: FRESH, reason: 'network' },
 )
 
 // ── DOWN: stale activity (the silent half-open zombie — sock present, ws OPEN, no frames) ────────────
@@ -159,7 +160,7 @@ eq(
     lastActivityAt: FRESH,
     now: NOW,
   }),
-  { upstreamConnected: false, lastUpstreamActivityMs: FRESH },
+  { upstreamConnected: false, lastUpstreamActivityMs: FRESH, reason: 'network' },
 )
 
 // ── 2a.4 (3): the sock===null POST-RECYCLE CONNECTING window. After the framework recycles a zombie,
@@ -175,10 +176,56 @@ eq(
 // CONTROL: sock=null while NOT connecting is still the real down verdict (no regression — a closed,
 // not-reconnecting socket must still be recoverable by the framework).
 eq(
-  'sock=null + NOT connecting → false, no transient masking (no regression)',
+  'sock=null + NOT connecting + no recorded cause → false, reason:network (never unspecified; no transient masking)',
   computeUpstreamHealth({ certRun: false, sockPresent: false, wsReadyState: undefined, lastActivityAt: 0, now: NOW, connecting: false }),
-  { upstreamConnected: false },
+  { upstreamConnected: false, reason: 'network' },
 )
+// W58: every down report carries a contract reason. A socket tearing down (CLOSING/CLOSED) with no
+// close event recorded yet used to report no reason -> framework logged reason=unspecified and recycled.
+eq(
+  'sock present + ws CLOSED + no recorded cause → network (not unspecified)',
+  computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_CLOSED, lastActivityAt: FRESH, now: NOW }),
+  { upstreamConnected: false, lastUpstreamActivityMs: FRESH, reason: 'network' },
+)
+eq(
+  'sock present + ws CLOSING + no recorded cause → network',
+  computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_CLOSING, lastActivityAt: FRESH, now: NOW }),
+  { upstreamConnected: false, lastUpstreamActivityMs: FRESH, reason: 'network' },
+)
+// W58: a reconnect in flight is transient even when the NEW socket object already exists (not yet
+// open) and an earlier close left reason 'network' — the framework must defer, not recycle.
+eq(
+  'reconnect in flight, new sock present but not open, last close network → transient',
+  computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_CLOSING, lastActivityAt: 0, now: NOW, connecting: true, lastDisconnectReason: 'network' }),
+  { upstreamConnected: false, reason: 'transient' },
+)
+eq(
+  'reconnect in flight, sock null, last close network → transient',
+  computeUpstreamHealth({ certRun: false, sockPresent: false, wsReadyState: undefined, lastActivityAt: 0, now: NOW, connecting: true, lastDisconnectReason: 'network' }),
+  { upstreamConnected: false, reason: 'transient' },
+)
+// W58: logged_out is terminal and is never transient, in every shape of down.
+eq(
+  'logged_out + sock present + ws CLOSED + connecting → logged_out',
+  computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_CLOSED, lastActivityAt: 0, now: NOW, connecting: true, lastDisconnectReason: 'logged_out' }),
+  { upstreamConnected: false, reason: 'logged_out' },
+)
+// W58: stale half-open with a recorded older cause keeps that cause; not-connecting stale -> network.
+eq(
+  'stale half-open, no recorded cause, not connecting → network',
+  computeUpstreamHealth({ certRun: false, sockPresent: true, wsReadyState: WS_OPEN, lastActivityAt: STALE, now: NOW }),
+  { upstreamConnected: false, lastUpstreamActivityMs: STALE, reason: 'network' },
+)
+// W58: every down report has a reason from the contract set.
+for (const [i, inp] of [
+  { sockPresent: false },
+  { sockPresent: true, wsReadyState: WS_CLOSED },
+  { sockPresent: true, wsReadyState: WS_CLOSING, connecting: true },
+  { sockPresent: true, wsReadyState: WS_OPEN, lastActivityAt: STALE },
+].entries()) {
+  const r = computeUpstreamHealth({ certRun: false, sockPresent: false, wsReadyState: undefined, lastActivityAt: 0, now: NOW, ...inp } as never)
+  eq(`down report #${i} has a contract reason`, r.upstreamConnected === false && ['transient', 'network', 'logged_out'].includes(r.reason as string), true)
+}
 // A genuine terminal logout must NOT be masked by the connecting window — logged_out wins (else a
 // revoked credential would silently defer forever instead of paging for a re-pair).
 eq(

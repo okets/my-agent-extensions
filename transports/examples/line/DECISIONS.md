@@ -374,3 +374,13 @@ connector's word: it proves reachability at its own door (`../../CONTRACT.md`, *
 - **Tests:** `npx tsx --test src/test-knock.test.ts src/inbound-check.test.ts src/webhook-knock.test.ts`
   (fake LINE via an injected `fetch`; the webhook test drives the real server over MCP in a
   certificate run with a stand-in secret — no network). No new packages.
+
+## Chat contract 0.3 (v1.1.0)
+
+Declares `contract_type: chat`, `contract_version: "0.3"`, `forward_mark: none`.
+
+- **Typings check:** this connector speaks LINE's Messaging API over plain HTTP and installs no LINE library, so there are no installed typings to read. Checked LINE's Messaging API reference (webhook message objects) instead.
+- **Forward: `none`.** LINE's message event objects carry no forward field, so the connector never sets `forwarded`.
+- **Voice: `ptt` follows LINE's message type.** LINE delivers what the app's microphone records as message type `audio` and an attached file as type `file`, so type `audio` is LINE's voice mark: `ptt: true` for `audio`, never for `file` (or any other type). This premise is the Connectors lead's; LINE's Messaging API reference neither confirms nor contradicts it (it describes the audio object only as "audio content sent from the source", with `id`, `duration`, `contentProvider`, and does not say how an attached audio file arrives; no voice flag exists). Not verified live: if a real attached audio file turns out to arrive as type `audio`, it would be treated as a voice note. Tested in `src/voice-mark.test.ts`.
+- **File name:** every `[attachment: <file name>]` placeholder in `content` (cert path, no-message-id path, failed download, `degradePlaceholder`) is now `[attachment]`. The name still travels in the media handle's `caption` when the file is stored.
+- **Group mark:** `groupId` is `source.groupId` (type `group`) or `source.roomId` (type `room`), also carried through the async media path. One-to-one chats set none. `from` is unchanged (`userId`, falling back to the group or room id).

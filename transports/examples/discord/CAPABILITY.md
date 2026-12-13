@@ -5,6 +5,10 @@ interface: transport
 backend: discord-gateway
 template_version: 1
 provenance: agent
+# Chat contract 0.3 (quoted text: an unquoted 0.3 is a number). forward_mark: marked.
+contract_type: chat
+contract_version: "0.3"
+forward_mark: marked
 roles:
   - dedicated
 session_held: false
@@ -151,7 +155,7 @@ the correct mime, attaching only the JSON `MediaHandle` to the drained `WireInbo
 the MCP wire). **Filename fidelity:** a file's ORIGINAL filename is preserved on the wire handle via
 `caption` (the framework `MediaHandle` has no dedicated filename field — the same contract telegram/whatsapp
 carry a document's name by). An image caption rides the message `content`; a download/store failure degrades
-HONESTLY to an `[image]` or `[attachment: filename]` placeholder in `content`, never a silent drop — for
+HONESTLY to an `[image]` or `[attachment]` placeholder in `content` (never the file name, contract 0.3), never a silent drop — for
 images AND files. Inbound ingestion is SERIALIZED (a per-arrival chain) so the connector-owned cursor still
 equals arrival order even when a media download awaits — the mint-at-push-time contract is preserved.
 **Outbound:** a handle (image OR file) on `transport/send.media` has its bytes `GET`-fetched from the endpoint
@@ -172,7 +176,7 @@ Discord voice memo arrives as a DM `MESSAGE_CREATE` with a single audio attachme
 `audio/ogg`) and the message `flags` bit `IS_VOICE_MESSAGE = 1<<13` set; a plain audio-file attachment is
 also handled. The connector classifies audio (voice-flag → true memo, else `audio/*` content-type / audio
 extension), downloads the bytes from the Discord CDN and `PUT`s them to `/api/media` as a
-`kind:'audio'` `MediaHandle` **with `ptt:true`** (+ `duration` from the memo's `duration_secs` when present).
+`kind:'audio'` `MediaHandle` (**with `ptt:true` only when the message carries the `IS_VOICE_MESSAGE` flag**, contract 0.3; a plain audio file is an audio handle without it) (+ `duration` from the memo's `duration_secs` when present).
 `ptt:true` is exactly how WhatsApp marks a voice note (`isVoiceNote`): the framework then transcribes the
 audio (Deepgram, `detect_language=true`), threads the DETECTED LANGUAGE through, and injects the
 VOICE_MODE_HINT so the brain replies speech-friendly. The transcript reaches the brain as text — the user's

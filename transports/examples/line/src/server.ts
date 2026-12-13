@@ -54,8 +54,8 @@
  * staged via the framework's by-handle media substrate (PUT/GET /api/media via MEDIA_ENDPOINT /
  * MEDIA_TOKEN) — the EXACT same mechanism as the Telegram, WhatsApp, and Discord sibling connectors.
  * Only the JSON MediaHandle ever crosses the MCP wire; bytes never ride the wire.
- * Audio handles are marked ptt:true so the framework's inbound-media router runs STT and the brain
- * gets a text transcript (exactly the sibling voice-note path). Location renders to text; sticker
+ * Audio handles (LINE message type "audio", the app's microphone) are marked ptt:true so the framework's
+ * inbound-media router runs STT; type "file" never is (contract 0.3). Location renders to text; sticker
  * degrades honestly (LINE sticker binaries are proprietary and have no portable media).
  * LINE webhook responses must be delivered within ~1 second, so media downloads are FIRE-AND-FORGET
  * (void+catch): the webhook tool returns {status:200} immediately; the async download/stage/enqueue
@@ -79,6 +79,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { isVoiceMessageType } from './voice-mark.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -501,6 +502,9 @@ interface WireInbound {
   kind?: 'message' | 'reaction' | 'edit'
   /** JSON-only media handles (S4). Binary bytes NEVER cross the MCP wire. */
   media?: MediaHandle[]
+  /** Contract 0.3: the group or room id for a message from a group/room; absent means a direct chat.
+   *  (LINE has no forward mark, so `forwarded` is never set: forward_mark: none.) */
+  groupId?: string
 }
 
 // ── Cert-run detection ─────────────────────────────────────────────────────────────────────
@@ -799,7 +803,7 @@ function degradePlaceholder(handle: MediaHandleLike): string {
     case 'image': return '[image]'
     case 'audio': return '[voice message]'
     case 'video': return '[video]'
-    case 'file': return `[attachment${handle.caption ? `: ${handle.caption}` : ''}]`
+    case 'file': return '[attachment]' // contract 0.3: never the sender's file name in content
     default: return '[unsupported message]'
   }
 }
@@ -869,6 +873,8 @@ interface MediaEventTask {
   from: string
   timestamp: number
   providerMessageId: string | undefined
+  /** Contract 0.3 group mark (group or room id), carried across the async media download. */
+  groupId?: string
 }
 
 /**
@@ -878,8 +884,8 @@ interface MediaEventTask {
  * preserved: events in the same LINE webhook batch get consecutive cursors in arrival order.
  */
 async function processOneMediaEvent(task: MediaEventTask): Promise<void> {
-  const { msg, from, timestamp, providerMessageId } = task
-  const base = { from, timestamp, ...(providerMessageId ? { providerMessageId } : {}) }
+  const { msg, from, timestamp, providerMessageId, groupId } = task
+  const base = { from, timestamp, ...(providerMessageId ? { providerMessageId } : {}), ...(groupId ? { groupId } : {}) }
   const messageId = msg.id ?? ''
 
   // If the content provider is external (not LINE-hosted), we cannot fetch via the LINE content API.
@@ -922,13 +928,14 @@ async function processOneMediaEvent(task: MediaEventTask): Promise<void> {
       // LINE audio duration is in milliseconds; the framework/Deepgram expect seconds on the handle.
       const durationMs = typeof msg.duration === 'number' ? msg.duration : undefined
       const durationSec = durationMs !== undefined ? Math.round(durationMs / 1000) : undefined
+      // Contract 0.3: ptt follows LINE's own message type. Type "audio" is what the LINE app's microphone
+      // sends (an attached file arrives as type "file", which never gets ptt), so it is marked as a voice
+      // note and the framework transcribes it.
       const handle = await downloadLineMediaToHandle(messageId, 'audio', {
-        ptt: true, // marks as voice note → framework routes to STT (audio-to-text capability)
+        ...(isVoiceMessageType(msg.type) ? { ptt: true } : {}),
         ...(durationSec !== undefined ? { duration: durationSec } : {}),
       })
       if (handle) {
-        // ptt:true on the audio handle signals the framework's inbound-media router to run STT.
-        // The brain then receives the transcript as text + voice-mode hint (same as WhatsApp/Telegram).
         enqueue({ ...base, content: '', media: [handle] })
       } else {
         enqueue({ ...base, content: '[voice message]' })
@@ -937,8 +944,7 @@ async function processOneMediaEvent(task: MediaEventTask): Promise<void> {
     }
     case 'file': {
       if (!messageId) {
-        const fname = msg.fileName
-        enqueue({ ...base, content: fname ? `[attachment: ${fname}]` : '[attachment]' })
+        enqueue({ ...base, content: '[attachment]' })
         break
       }
       const fname = msg.fileName
@@ -950,7 +956,7 @@ async function processOneMediaEvent(task: MediaEventTask): Promise<void> {
         if (fname && !handle.caption) handle.caption = fname
         enqueue({ ...base, content: '', media: [handle] })
       } else {
-        enqueue({ ...base, content: fname ? `[attachment: ${fname}]` : '[attachment]' })
+        enqueue({ ...base, content: '[attachment]' }) // contract 0.3: no file name in content
       }
       break
     }
@@ -1031,7 +1037,9 @@ function processWebhookBody(parsed: unknown): void {
     if (dedupKey && !markSeen(dedupKey)) continue
     inboundReceivedCount++
     const timestamp = typeof ev.timestamp === 'number' ? ev.timestamp : Date.now()
-    const base = { from, timestamp, ...(providerMessageId ? { providerMessageId } : {}) }
+    // Contract 0.3 group mark: a message from a group or room carries its id; a one-to-one chat sets none.
+    const groupId = src?.type === 'group' || src?.type === 'room' ? (src.groupId ?? src.roomId) : undefined
+    const base = { from, timestamp, ...(providerMessageId ? { providerMessageId } : {}), ...(groupId ? { groupId } : {}) }
 
     if (msg.type === 'text') {
       // ── Plain text (synchronous, unchanged from text-only build) ──────────────────────
@@ -1052,7 +1060,7 @@ function processWebhookBody(parsed: unknown): void {
       } else {
         // Live mode: async CDN fetch + stage (same fire-and-forget contract as other media).
         // The task is added to mediaQueue; processOneMediaEvent handles the 'sticker' type.
-        mediaQueue.push({ msg, from, timestamp, providerMessageId })
+        mediaQueue.push({ msg, from, timestamp, providerMessageId, groupId })
       }
     } else if (isCertRun()) {
       // ── Cert/echo mode: media degrade (synchronous, no network) ───────────────────────
@@ -1062,14 +1070,14 @@ function processWebhookBody(parsed: unknown): void {
         kind === 'image' ? '[image]'
         : kind === 'audio' ? '[voice message]'
         : kind === 'video' ? '[video]'
-        : kind === 'file' ? (msg.fileName ? `[attachment: ${msg.fileName}]` : '[attachment]')
+        : kind === 'file' ? '[attachment]'
         : `[${kind}]`
       enqueue({ ...base, content })
     } else {
       // ── Live mode: queue for async download (cursor minted at enqueue time in the async task) ──
       // We store the pre-resolved fields (from, timestamp, providerMessageId) alongside the msg so
       // the async task doesn't need to re-derive them from the event.
-      mediaQueue.push({ msg, from, timestamp, providerMessageId })
+      mediaQueue.push({ msg, from, timestamp, providerMessageId, groupId })
     }
   }
 

@@ -241,3 +241,33 @@ live version is being announced, this explanation does not hold.
 
 Not changed: `Browsers.ubuntu('Chrome')`, reconnect count and backoff (`close-policy.ts`), keepalive /
 watchdog, registration gating, link previews, auth/session files, dependencies (none added or upgraded).
+
+## W58 — `transport/health` always names a reason; reconnects in flight are marked (v1.0.1)
+
+**Problem.** A deployment's journal showed `upstream health DECISION: dead reason=unspecified` before
+8 recycles in 3 days. The framework defers a down report only when it is marked `transient`; a down
+report with no reason is recycled. `computeUpstreamHealth` left `reason` unset when the socket was
+tearing down (ws CLOSING/CLOSED) or null with no close recorded and nothing in flight, and it marked a
+reconnect `transient` only while `sock` was null — not once the new socket object existed but was not
+open yet.
+
+**Change** (`health.ts`, `close-policy.ts`, `server.ts`; values are the contract's `reason` set in
+`CONTRACT.md` "Upstream liveness" step 4: `transient` | `network` | `logged_out`):
+- Every down report carries a reason. Precedence: `logged_out` (terminal, never masked) > `transient`
+  while a (re)connect is in flight (sock null or new socket not open) > the last recorded close cause >
+  `network` (environmental, recoverable) when nothing was recorded.
+- Every close logs the Baileys DisconnectReason code with its name (`statusCode=408 (connectionLost)`)
+  plus the health reason it maps to, so the cause of the closes can be found in the journal.
+- A logged-out close keeps `reason: logged_out` and is never reported as `transient`.
+
+Not changed: close decisions, backoff, watchdog, pairing.
+
+## Chat contract 0.3 (v1.1.0)
+
+Declares `contract_type: chat`, `contract_version: "0.3"`, `forward_mark: marked`.
+
+- **Typings check** (installed `@whiskeysockets/baileys` 7.0.0-rc13, `WAProto/index.d.ts`): `IContextInfo.isForwarded?: boolean|null` (and `forwardingScore?: number|null`) exist; `contextInfo` sits on the message-type object (`extendedTextMessage`, `imageMessage`, `audioMessage`, `documentMessage`, `videoMessage`, ...), not on the top-level message; `IAudioMessage.ptt?: boolean|null` exists.
+- **Forward:** `forwarded: true` only when a message-type object carries `contextInfo.isForwarded === true` (`src/inbound-marks.ts`, one wrapper level searched for `documentWithCaptionMessage` and similar). `forwardingScore` alone is not the service's mark and is ignored; so is `messageContextInfo`.
+- **File name:** the offline-degrade path wrote `[document: <file name>]` into `content`; it now writes `[document]`. The name still travels in the media handle's `caption` when the file is stored.
+- **Voice:** `ptt: true` only from `audioMessage.ptt === true`; unchanged, already compliant.
+- **Group mark:** `groupId` is the group JID (`...@g.us`) for any group message, and on edits from `messages.update`. Direct chats set none.
