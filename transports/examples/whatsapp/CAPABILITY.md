@@ -95,6 +95,15 @@ source of truth, so the retained bounded backlog is zero-loss across a re-drain.
   the caption verbatim + a bracketed placeholder (e.g. `[sticker]`, `[video — not viewable yet]`) —
   never a silent drop, and the text path is never affected.
 
+## One picture, one turn (inbound)
+
+The kind of an inbound message is decided on its unwrapped content (Baileys
+`normalizeMessageContent`), so disappearing, view-once, captioned-document and associated-child
+envelopes read as what they hold. `src/companions.ts` then makes two copies of one picture or video
+(dual upload, tied by message association) a single turn; a copy that arrives first without a caption
+waits up to 3 s for the original's. Album headers and context-only, key-distribution-only or empty
+messages make no turn (one log line). A kind still unsupported logs its field names, never content.
+
 ## Onboarding — interactive handshake (QR + pairing code)
 
 Onboarding is an **interactive handshake** (M10.5): the connector emits typed onboarding artifacts the
