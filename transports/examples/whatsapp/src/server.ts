@@ -52,6 +52,8 @@ import baileysPkg, {
   fetchLatestWaWebVersion,
   Browsers,
   proto,
+  normalizeMessageContent,
+  jidNormalizedUser,
   type WASocket,
   type BaileysEventMap,
   type WAMessage,
@@ -64,6 +66,8 @@ import qrcodePkg from 'qrcode'
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, promises as fsp } from 'node:fs'
 import { join, isAbsolute } from 'node:path'
 import { InboundCatchup } from './offline-catchup.js'
+// Pure, dependency-free one-picture-one-turn rule: second copies, contentless messages, field names for the log.
+import { PictureCopies, associationOf, describeFields, hasNoContent } from './companions.js'
 import { CursorQueue } from './cursor-queue.js'
 // Pure, dependency-free close-code policy (B1). The reconnect verdict lives here so it is unit-tested
 // without the folder-local node_modules; this file performs the side-effects of its decision.
@@ -606,6 +610,24 @@ async function flushCredSaves(): Promise<void> {
 }
 
 // ── Inbound mapping (ported + extended from plugin.ts messages.upsert) ──────────────────────
+const pictureCopies = new PictureCopies()
+
+/** Identity of a picture/video for the one-turn rule: chat + sender + message id. The sender is part of
+ *  it, so nobody in a group can make another member's picture count as already delivered. */
+function pictureKey(msg: WAMessage, id: string): string {
+  return `${msg.key.remoteJid}|${jidNormalizedUser(msg.key.participant ?? msg.key.remoteJid ?? '')}|${id}`
+}
+
+/** Tell the one-turn rule the captions of the ORIGINAL pictures/videos in a batch (see offerCaption). */
+function noteCaptions(messages: WAMessage[]): void {
+  for (const msg of messages) {
+    const m = normalizeMessageContent(msg.message)
+    const media = m?.imageMessage ?? m?.videoMessage
+    if (!m || !media || !msg.message || !msg.key?.id || msg.key.fromMe || associationOf(msg.message, m)?.isCopy) continue
+    pictureCopies.offerCaption(pictureKey(msg, msg.key.id), media.caption ?? '')
+  }
+}
+
 async function handleUpsert(upsert: BaileysEventMap['messages.upsert']): Promise<void> {
   // `notify` = live; `append` = offline catch-up replayed on reconnect (filtered by watermark / dedupe /
   // real-content — see offline-catchup.ts). Anything else is not inbound.
@@ -613,6 +635,7 @@ async function handleUpsert(upsert: BaileysEventMap['messages.upsert']): Promise
   if (catchup) {
     console.warn(`[whatsapp] offline catch-up: delivering ${catchup.count} message(s) that arrived while disconnected (oldest ${new Date(catchup.oldestMs).toISOString()})`)
   }
+  noteCaptions(deliver)
   for (const msg of deliver) {
     // inboundReceived = raw provider events handed to ingest (live notify + accepted catch-up append);
     // inboundEnqueued is counted inside the queue. Their divergence is what the framework's silent-drop
@@ -654,10 +677,19 @@ async function ingestMessage(msg: WAMessage): Promise<void> {
   const from = isGroup ? (msg.key.participant ?? remoteJid) : remoteJid
   const providerMessageId = msg.key.id ?? undefined
   const timestamp = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now()
-  const m = msg.message
-  if (!m) return
+  const raw = msg.message
+  if (!raw) return
+  // Decide the kind on the UNWRAPPED content (disappearing, view-once, captioned document, associated
+  // child…). An envelope with nothing inside stays as it is and surfaces as unsupported below.
+  const m = normalizeMessageContent(raw) ?? raw
   // Record the Baileys message key so the onMarkRead hook (transport/mark_read) can look it up later.
   rememberInboundKey(providerMessageId, msg.key)
+  // A message with no content of its own (album header, context-only, key distribution) makes no turn.
+  if (hasNoContent(m)) {
+    console.warn(`[whatsapp] no turn for message ${providerMessageId ?? '(no id)'}: no content of its own (${describeFields(raw, m)})`)
+    void markRead(msg)
+    return
+  }
   // NO cursor here — enqueue() mints it at push time (contract Cursor rule 1; see CursorQueue). Anything
   // awaited below (media downloads) therefore cannot let a later message overtake this one.
   const base = {
@@ -667,6 +699,28 @@ async function ingestMessage(msg: WAMessage): Promise<void> {
     // Contract 0.3: the group mark, and the service's own forward mark (never guessed from the text).
     ...(isGroup ? { groupId: remoteJid } : {}),
     ...(isForwardedWaMessage(m as never) ? { forwarded: true } : {}),
+  }
+
+  /** Deliver a picture/video, or drop it when its other-quality copy already made the turn. */
+  const deliverOnce = async (ownCaption: string, send: (caption: Promise<string>) => Promise<boolean>): Promise<void> => {
+    const association = associationOf(raw, m)
+    const isCopy = association?.isCopy === true
+    const kind = association ? (proto.MessageAssociation.AssociationType[association.type] ?? association.type) : 'original'
+    const pictureId = isCopy ? association.parentId : providerMessageId
+    if (!pictureId) {
+      await send(Promise.resolve(ownCaption))
+    } else {
+      const result = await pictureCopies.carry(pictureKey(msg, pictureId), { isCopy, caption: ownCaption }, send)
+      if (result !== 'carried') {
+        console.warn(`[whatsapp] no turn for message ${providerMessageId}: second copy of ${pictureId}, already delivered (${kind})`)
+        // Never lose the sender's words: the first copy went out without this caption.
+        if (result === 'duplicate-with-missed-caption') enqueue({ ...base, content: ownCaption })
+      } else if (association) {
+        // Tied to another message, yet a turn of its own: name the tie, so a stray companion can be recognised.
+        console.warn(`[whatsapp] message ${providerMessageId} tied to ${association.parentId} made its own turn (${kind})`)
+      }
+    }
+    void markRead(msg)
   }
 
   // ── Reaction ──────────────────────────────────────────────────────────────────────────────
@@ -733,14 +787,18 @@ async function ingestMessage(msg: WAMessage): Promise<void> {
   // ── Image (+caption) ────────────────────────────────────────────────────────────────────────
   const imageMsg = m.imageMessage
   if (imageMsg) {
-    const caption = imageMsg.caption ?? ''
-    const handle = await downloadToHandle(msg, { kind: 'image', mime: imageMsg.mimetype ?? 'image/jpeg' })
-    if (handle) {
-      enqueue({ ...base, content: caption, media: [handle] })
-    } else {
-      enqueue({ ...base, content: degradeContent('photo', caption) })
-    }
-    void markRead(msg)
+    await deliverOnce(imageMsg.caption ?? '', async (captionReady) => {
+      const [handle, caption] = await Promise.all([
+        downloadToHandle(msg, { kind: 'image', mime: imageMsg.mimetype ?? 'image/jpeg' }),
+        captionReady,
+      ])
+      if (handle) {
+        enqueue({ ...base, content: caption, media: [handle] })
+      } else {
+        enqueue({ ...base, content: degradeContent('photo', caption) })
+      }
+      return handle !== null
+    })
     return
   }
 
@@ -777,12 +835,15 @@ async function ingestMessage(msg: WAMessage): Promise<void> {
     return
   }
   if (m.videoMessage) {
-    const caption = m.videoMessage.caption ?? ''
-    enqueue({ ...base, content: degradeContent('video — not viewable yet', caption) })
-    void markRead(msg)
+    await deliverOnce(m.videoMessage.caption ?? '', async (captionReady) => {
+      enqueue({ ...base, content: degradeContent('video — not viewable yet', await captionReady) })
+      return true
+    })
     return
   }
   // Unknown kind — never silent. (No content + no handle means nothing surfaced otherwise.)
+  // Name it in the log: field NAMES only, never a value.
+  console.warn(`[whatsapp] unsupported message ${providerMessageId ?? '(no id)'} (${describeFields(raw, m)})`)
   enqueue({ ...base, content: degradeContent('unsupported message', '') })
   void markRead(msg)
 }

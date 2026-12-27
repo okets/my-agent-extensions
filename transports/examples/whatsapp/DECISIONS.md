@@ -271,3 +271,31 @@ Declares `contract_type: chat`, `contract_version: "0.3"`, `forward_mark: marked
 - **File name:** the offline-degrade path wrote `[document: <file name>]` into `content`; it now writes `[document]`. The name still travels in the media handle's `caption` when the file is stored.
 - **Voice:** `ptt: true` only from `audioMessage.ptt === true`; unchanged, already compliant.
 - **Group mark:** `groupId` is the group JID (`...@g.us`) for any group message, and on edits from `messages.update`. Direct chats set none.
+
+## 2026-12-27 — One picture = one turn (v1.1.1)
+
+**Problem.** A picture sent from a phone can arrive as two messages about a second apart, in either
+order. The connector read `msg.message` raw, so anything inside an envelope became its own
+`[unsupported message]` turn beside the picture.
+
+**Change.**
+- The kind is decided on `normalizeMessageContent(msg.message)`.
+- `src/companions.ts` (dependency-free): copies of one picture or video tied by a `messageAssociation`
+  dual-upload type (HD image, HD video, HEVC video) make one turn; the first to arrive carries it. A copy
+  that precedes its original without a caption waits up to 3 s for it; a caption that comes later still
+  is delivered as text. If the first copy cannot be downloaded, the second still brings the picture.
+  Album items and other associations are never merged.
+- Album headers and context-only, key-distribution-only or empty messages make no turn (one log line,
+  still marked read).
+- A message that still ends as unsupported logs its field names, never a value.
+
+**Proven** by `src/companions.test.ts` (the real intake code against the library's own proto): wrapped
+messages read as what they hold, both arrival orders give one turn.
+
+**Confirmed in the field.** A real picture sent from a phone arrived as two messages about a second
+apart. The second was the higher-quality copy of the same picture, tied to the first by the dual-upload
+association for HD images. With this change it made no turn of its own, and the picture with its caption
+arrived as one turn.
+
+**Known limits.** The pairing of copies is in memory only (a restart between the two gives a second
+turn, not a loss). A kind newer than the installed library decodes as empty and is skipped with a log line.
