@@ -292,9 +292,10 @@ order. The connector read `msg.message` raw, so anything inside an envelope beca
 **Proven** by `src/companions.test.ts` (the real intake code against the library's own proto): wrapped
 messages read as what they hold, both arrival orders give one turn.
 
-**Not proven.** Which kind the second message really is in the field. The higher-quality copy is the
-leading hypothesis. Another candidate, a `protocolMessage` carrying `mediaNotifyMessage`, would still
-surface as unsupported, now with its field names logged.
+**Confirmed in the field.** A real picture sent from a phone arrived as two messages about a second
+apart. The second was the higher-quality copy of the same picture, tied to the first by the dual-upload
+association for HD images. With this change it made no turn of its own, and the picture with its caption
+arrived as one turn.
 
 **Known limits.** The pairing of copies is in memory only (a restart between the two gives a second
 turn, not a loss). A kind newer than the installed library decodes as empty and is skipped with a log line.
